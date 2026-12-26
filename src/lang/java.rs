@@ -285,8 +285,12 @@ fn extract_java_type_bounds(
                 _ => {}
             }
         }
-        if let (Some(p), Some(b)) = (param_name, bound_type) {
-            bounds.insert(p, b);
+        // `class In<T>` inside `class Out<T extends A>` has a `T` of its own.
+        if let Some(p) = param_name {
+            match bound_type {
+                Some(b) => bounds.insert(p, b),
+                None => bounds.remove(&p),
+            };
         }
     }
     bounds
@@ -394,6 +398,11 @@ pub(super) fn walk(
 
             let class_bounds = extract_java_type_bounds(node, src, type_bounds);
             record_generics(node, src, &type_name, facts);
+            let own = (facts.generics.params.last()).filter(|(t, _)| *t == type_name);
+            let bounds: Vec<_> = (own.into_iter().flat_map(|(_, ps)| ps))
+                .filter_map(|p| Some((type_name.clone(), p.clone(), class_bounds.get(p)?.clone())))
+                .collect();
+            facts.generics.param_bounds.extend(bounds);
 
             let mut fields = Vec::new();
             if let Some(body) = node.child_by_field_name("body") {

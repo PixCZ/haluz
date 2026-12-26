@@ -324,6 +324,10 @@ pub(super) struct Input {
     /// `SuperArg(t, s, i, a)`: `t` extends `s<.., a (i-th), ..>`; `TypeParam(t, i, p)`.
     pub(super) super_arg: Vec<(Id, Id, usize, Id)>,
     pub(super) type_param: Vec<(Id, usize, Id)>,
+    /// Java: `ParamBound(t, p, b)`: `t`'s type parameter `p` extends `b`.
+    pub(super) param_bound: Vec<(Id, Id, Id)>,
+    /// Java: `MethodBound(s, p, b)`: the generic method `s`'s own type parameter `p` extends `b`.
+    pub(super) method_bound: Vec<(Id, Id, Id)>,
     /// `Field(o, f, t)`: a typed field; `FieldInit(o, f, v)`: an untyped one's initial value.
     pub(super) field: Vec<(Id, Id, Id)>,
     pub(super) field_init: Vec<(Id, Id, Id)>,
@@ -1637,6 +1641,13 @@ impl<'a> Builder<'a> {
                 self.i.type_param.push((t, i, p));
             }
         }
+        for (t, p, b) in &f.generics.param_bounds {
+            if let Some(td) = f.types.iter().find(|x| x.name == *t) {
+                self.at = td.span.start_byte;
+            }
+            let bound = (self.t(t), self.t(p), self.t(b));
+            self.i.param_bound.push(bound);
+        }
         for (i, n, list) in f.generics.cs_constraints.iter().filter(|_| cs) {
             self.at = f.symbols.get(*i).map_or(0, |s| s.span.start_byte);
             let ts = list.iter().map(|t| self.t(t)).collect();
@@ -1801,8 +1812,16 @@ impl<'a> Builder<'a> {
                             .collect();
                         self.i.sig.insert(id, sig);
                         // MethTp(m, p, j, i) <- Flag(nominal), a method m's own type parameter.
-                        for (ti, (p, _)) in s.decl.type_params.iter().enumerate() {
-                            let pid = self.s.id(p);
+                        let java = !self.is_cs();
+                        for (ti, (p, bound)) in s.decl.type_params.iter().enumerate() {
+                            let pid = match java {
+                                true => self.t(p),
+                                false => self.s.id(p),
+                            };
+                            if let Some(b) = bound.as_deref().filter(|_| java) {
+                                let b = self.t(b.split('&').next().unwrap_or(b));
+                                self.i.method_bound.push((id, pid, b));
+                            }
                             self.i.meth_tp.push((name, pid, usize::MAX, ti));
                             for (j, w) in s.decl.written_params.iter().enumerate() {
                                 if w == p {

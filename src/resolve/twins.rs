@@ -47,10 +47,10 @@ pub(super) fn pin_of(ty: &str) -> Option<&str> {
     type_package(ty)
 }
 
-/// The position a type name written in a method body is looked up from. C# only (§7.8.2 walks
-/// out of the types and namespaces around it); the other languages keep their reading without one.
+/// The position a type name written in a method body is looked up from. C# and Kotlin only (they
+/// walk out of the types around it); the other languages keep their reading without one.
 pub(super) fn written_at(facts: &FileFacts, at: usize) -> Option<usize> {
-    (facts.lang == LangId::CSharp).then_some(at)
+    matches!(facts.lang, LangId::CSharp | LangId::Kotlin).then_some(at)
 }
 
 /// `ty` as an answer writes it: [`GLOBAL`] is no name of the source.
@@ -596,7 +596,7 @@ impl QuerySession {
             return None;
         }
         let lang = code_lang(f.lang);
-        if matches!(lang, LangId::CSharp | LangId::Java) {
+        if matches!(lang, LangId::CSharp | LangId::Java | LangId::Kotlin) {
             return Some(self.type_scope(f, lang, at));
         }
         if lang == LangId::TypeScript
@@ -632,10 +632,10 @@ impl QuerySession {
         Some(self.file_key(&target))
     }
 
-    /// C#: the namespace and the types around byte `at` of `f`'s file, dotted (`Ns.Outer`,
+    /// C#, Java, Kotlin: the namespace and the types around byte `at` of `f`'s file, dotted (`Ns.Outer`,
     /// `global.Outer`): where a simple name written there is looked up from, innermost first
     /// (§7.8.2), and the home of a type declared there (a nested type is not its namespace's twin).
-    fn type_scope(&self, f: &FileFacts, lang: LangId, at: usize) -> String {
+    pub(super) fn type_scope(&self, f: &FileFacts, lang: LangId, at: usize) -> String {
         let mut around: Vec<&TypeDef> = f
             .types
             .iter()
@@ -726,8 +726,15 @@ impl QuerySession {
     /// Whether a definition owned by `owner` at `span` of `path` belongs to the twin `pin`.
     /// Go keeps its old reading: a package directory or `package` clause of that name.
     pub(super) fn in_home(&self, path: &Path, owner: &str, span: Option<&Span>, pin: &str) -> bool {
+        let home = self.owner_home(path, owner, span);
+        if (self.files.get(path)).is_some_and(|f| f.lang == LangId::Kotlin)
+            && let Some(home) = &home
+        {
+            // A nested type is not its package's.
+            return home == pin;
+        }
         self.in_package(path, pin)
-            || self.owner_home(path, owner, span).is_some_and(|h| h == pin)
+            || home.is_some_and(|h| h == pin)
             // Methods declared apart from their type (Go, Rust `impl`, C# partial elsewhere).
             || self.files.get(path).is_some_and(|f| {
                 let ci = f.lang.is_case_insensitive();
@@ -756,6 +763,9 @@ impl QuerySession {
         let lang = code_lang(facts.lang);
         if lang == LangId::Java {
             return self.java_home(facts, qual, name, at);
+        }
+        if lang == LangId::Kotlin {
+            return self.kotlin_home(facts, qual, local, cands, at);
         }
         let ci = lang.is_case_insensitive();
         let in_cands = |k: &String| cands.contains(k);
@@ -873,10 +883,7 @@ impl QuerySession {
                 return Some(k);
             }
             // A package's import names its type exactly: none of the repo's.
-            let exact_imports = matches!(
-                lang,
-                LangId::Kotlin | LangId::Scala | LangId::Php | LangId::CSharp
-            );
+            let exact_imports = matches!(lang, LangId::Scala | LangId::Php | LangId::CSharp);
             return exact_imports.then(|| LIBRARY.to_string());
         }
         let src = self.sources.get(&facts.path).map_or("", String::as_str);
@@ -906,7 +913,7 @@ impl QuerySession {
                 }
             }
         }
-        // Namespaces the file opens whole: Kotlin `.*`, Scala `._`, C# `using`, VB
+        // Namespaces the file opens whole: Scala `._`, C# `using`, VB
         // `Imports`, C++ `using namespace`.
         let mut opened = opened(src, cands);
         if lang == LangId::VisualBasic {

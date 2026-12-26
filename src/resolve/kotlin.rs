@@ -233,6 +233,84 @@ impl QuerySession {
         }
     }
 
+    /// Which of the twins `cands` a name means (see [`Self::decide_home`]): a type nested in one
+    /// around it or in that one's supertype, else an import's, the package's, then a `.*` import's.
+    pub(super) fn kotlin_home(
+        &self,
+        f: &FileFacts,
+        qual: Option<&str>,
+        local: &str,
+        cands: &[String],
+        at: Option<usize>,
+    ) -> Option<String> {
+        let home = |h: &str| cands.iter().find(|k| *k == h).cloned();
+        let package = self.home_at(&f.path, LangId::Kotlin, at.unwrap_or(0));
+        let scope = self.type_scope(f, LangId::Kotlin, at.unwrap_or(0));
+        let inside = scope.strip_prefix(&package).unwrap_or("");
+        let around = || {
+            let ends = inside.match_indices('.').map(|(i, _)| i).skip(1);
+            let ends: Vec<usize> = ends.chain([inside.len()]).filter(|e| *e > 0).collect();
+            (ends.into_iter().rev()).map(|e| format!("{package}{}", &inside[..e]))
+        };
+        let import = |n: &str| {
+            let i = (f.imports.iter()).find(|i| i.local_name == n && i.original_name != "*")?;
+            let path = i.module_path.trim_start_matches("import ");
+            let from = path.strip_suffix(i.original_name.as_str()).unwrap_or(path);
+            Some((from.trim_end_matches('.'), i.original_name.as_str()))
+        };
+        let src = self.sources.get(&f.path).map_or("", String::as_str);
+        if let Some(q) = qual {
+            let (head, rest) = q.split_at(q.find('.').unwrap_or(q.len()));
+            if let Some((from, name)) = import(head) {
+                return home(&format!("{from}.{name}{rest}"));
+            }
+            return (around()
+                .chain([package.clone()])
+                .map(|s| format!("{s}.{q}")))
+            .chain([q.to_string()])
+            .chain(wildcard_imports(src).iter().map(|w| format!("{w}.{q}")))
+            .find_map(|h| home(&h));
+        }
+        for outer in around() {
+            if let Some(h) = home(&outer) {
+                return Some(h);
+            }
+            let name = outer.rsplit('.').next().unwrap_or_default();
+            let ty = (f.types.iter()).find(|t| t.name == name);
+            for sup in ty.into_iter().flat_map(|t| &t.supertypes) {
+                let of = format!(".{}", normalize_type_name(sup));
+                if let [k] = cands
+                    .iter()
+                    .filter(|k| k.ends_with(&of))
+                    .collect::<Vec<_>>()[..]
+                {
+                    return Some(k.clone());
+                }
+            }
+        }
+        if let Some((from, _)) = import(local) {
+            // Text of unknown place may stand beside the nested one.
+            if at.is_none() && f.types.iter().any(|t| t.name == local) {
+                return None;
+            }
+            return Some(home(from).unwrap_or_else(|| LIBRARY.to_string()));
+        }
+        if at.is_none() {
+            let own: Vec<_> = (f.types.iter().enumerate())
+                .filter(|(_, t)| t.name == local)
+                .collect();
+            match own[..] {
+                [] => {}
+                [(i, _)] => return self.type_home(&f.path, i),
+                _ => return None,
+            }
+        }
+        home(&package).or_else(|| {
+            let mut opened = wildcard_imports(src).into_iter().filter_map(home);
+            opened.next().filter(|_| opened.next().is_none())
+        })
+    }
+
     /// Of the usages of a type `ident`, drops those that mean another outer type's than
     /// `raw_query` names (`LoginContract.Event`); one that nothing decides stays as `probable`.
     pub(super) fn keep_kotlin_nested(

@@ -921,6 +921,15 @@ pub(super) fn solve(
             .flat_map(|&(d, d2, i2, x)| get(&sub_by_s, d).map(move |h| (h, d2, i2, x)))
             .collect();
         super_args.extend(below);
+        // SuperArg(h, d, i, b) instead of SuperArg(h, d, i, p) <- ParamBound(h, p, b).
+        let bounds: HashMap<(Id, Id), Id> = inp
+            .param_bound
+            .iter()
+            .map(|&(h, p, b)| ((h, p), b))
+            .collect();
+        for (h, _, _, a) in &mut super_args {
+            *a = bounds.get(&(*h, *a)).copied().unwrap_or(*a);
+        }
         super_args.sort_unstable();
         super_args.dedup();
     }
@@ -1010,6 +1019,16 @@ pub(super) fn solve(
     //     FieldEnv(h, f, p, a).
     // Env(e, p, a) <- Flag(nominal), Need(e), ECallFree(e, m), EAt(e, s, _), SymOwner(s, h),
     //     MethodOf(h, m, _, s2), SymOwner(s2, d), TypeParam(d, i, p), SuperArg(h, d, i, a).
+    // Java, C#: the types around a nested one, the nearest first.
+    let mut outers: HashMap<Id, Vec<Id>> = HashMap::new();
+    for &(t, o) in &inp.type_outer {
+        outers.entry(t).or_default().push(o);
+    }
+    for os in outers.values_mut() {
+        os.sort_unstable_by_key(|o| {
+            std::cmp::Reverse(inp.type_outer.iter().filter(|x| x.0 == *o).count())
+        });
+    }
     let (mut field_env, mut field_own_tp) = (Vec::new(), Vec::new());
     if k.nominal {
         for &(d, fl) in &own_field {
@@ -1024,14 +1043,25 @@ pub(super) fn solve(
     let field_env: ByPair<(Id, Id)> = Relation::from_vec(field_env);
     let field_own_tp: ByPair<(usize, Id)> = Relation::from_vec(field_own_tp);
     if k.nominal {
-        let owners = |e: Id| (e_at.get(&e).into_iter()).flat_map(|&(s, _)| owner_of(s));
+        // The class around the read that has the member: its own, else the nearest outer one.
+        let holder = |e: Id, has: &dyn Fn(Id) -> bool| {
+            let own = (e_at.get(&e).into_iter()).flat_map(|&(s, _)| owner_of(s));
+            own.filter_map(|h| {
+                let around = outers.get(&h).into_iter().flatten().copied();
+                std::iter::once(h).chain(around).find(|&o| has(o))
+            })
+            .collect::<Vec<_>>()
+        };
+        let has_fl = |o: Id, fl: Id| {
+            own_field.contains(&(o, fl)) || get(&sub, o).any(|s| own_field.contains(&(s, fl)))
+        };
         for &(e, n) in (inp.e_name.iter()).filter(|(e, _)| needed(e) && set(&has_field, *e)) {
-            for h in owners(e) {
+            for h in holder(e, &|o| has_fl(o, n)) {
                 env_seed.extend(get(&field_env, (h, n)).map(|(p, a)| ((e, p), a)));
             }
         }
         for &(e, mm) in inp.e_call_free.iter().filter(|(e, _)| needed(e)) {
-            for h in owners(e) {
+            for h in holder(e, &|o| get(&method_sym, (o, mm)).next().is_some()) {
                 for d in get(&method_sym, (h, mm)).flat_map(owner_of) {
                     for (i, p) in get(&type_param_by_t, d) {
                         env_seed.extend(get(&super_arg, (h, d, i)).map(|a| ((e, p), a)));
@@ -1966,11 +1996,41 @@ pub(super) fn solve(
     }
     // Java, C#: a type parameter nothing binds (`List<V>` in `Box<V>`, a raw `Map`) is no type.
     // Drop RecvTy(c, p) <- Flag(nominal), TypeParam(_, _, p), !TypeDecl(p).
-    // shortcut: a class parameter's bound (`V extends Node`) is not in the facts; the call stays
-    // unresolved instead of being its bound's.
+    // Java: a parameter of the method or class around the call is at least its bound (`xs.get(0)`
+    // of a `List<T>` in `<T extends Svc> void f(..)`); only probable, as `T` may be another's.
+    // RecvTy(c, b), BlindCall(c) <- RecvTy(c, p), CallRecv(c, e), EAt(e, s, _), !(a type of c),
+    //     (MethodBound(s, p, b) or SymOwner(s, t), (o in t + Outer(t)), ParamBound(o, p, b)).
+    let mut blind_calls: HashSet<Id> = HashSet::new();
     if k.nominal {
-        let params: HashSet<Id> = inp.type_param.iter().map(|&(.., p)| p).collect();
-        recv_ty.retain(|(_, h)| !params.contains(h) || set(&type_decl, *h));
+        let mut params: HashSet<Id> = inp.type_param.iter().map(|&(.., p)| p).collect();
+        params.extend(inp.method_bound.iter().map(|b| b.1));
+        let is_param = |h: Id| params.contains(&h) && !set(&type_decl, h);
+        let known = recv_ty.iter().filter(|r| set(&type_decl, r.1));
+        let sure: HashSet<Id> = known.map(|r| r.0).collect();
+        for (c, h) in recv_ty
+            .iter_mut()
+            .filter(|r| is_param(r.1) && !sure.contains(&r.0))
+        {
+            let Some(&(s, _)) = recv_of.get(c).and_then(|e| e_at.get(e)) else {
+                continue;
+            };
+            let own = inp.method_bound.iter().find(|b| b.0 == s && b.1 == *h);
+            let of_class = || {
+                let around = owner_of(s).flat_map(|t| {
+                    std::iter::once(t).chain(outers.get(&t).into_iter().flatten().copied())
+                });
+                let declares = |o: &Id| get(&type_param_by_t, *o).any(|(_, p)| p == *h);
+                let o = around.into_iter().find(declares)?;
+                (inp.param_bound.iter()).find(|b| b.0 == o && b.1 == *h)
+            };
+            if let Some(b) = own.or_else(of_class) {
+                blind_calls.insert(*c);
+                *h = get(&f.head, b.2).next().unwrap_or(b.2);
+            }
+        }
+        // Another method's parameter stays: `client.get(..).map(..)` of a `<E> Mono<E> get(..)`.
+        let of_class: HashSet<Id> = inp.type_param.iter().map(|&(.., p)| p).collect();
+        recv_ty.retain(|(_, h)| !of_class.contains(h) || set(&type_decl, *h));
     }
     // Java, C#: a call on a receiver of unknown type, in a chain: when every method of the name in
     // the loaded files returns the one type, the next call is probably on it.
@@ -1979,7 +2039,6 @@ pub(super) fn solve(
     //     TypeDecl(h), (one such h).
     // RecvTy(c, h), BlindCall(c) <- Flag(nominal), CallRecv(c, e), !RecvTy(c, _), Blind(e, h).
     // (An exact row of such a call is only probable; one through the hierarchy stays.)
-    let mut blind_calls: HashSet<Id> = HashSet::new();
     if k.nominal {
         let untyped = |e: Id| get(&expr_type, e).next().is_none();
         let one_head = |rets: Vec<Id>| -> Option<Id> {
@@ -3415,12 +3474,16 @@ pub(super) fn solve(
     }
     // C++, Java, C#: a bare name nothing here declares may be a field a type further up declares.
     // Ask(o, n) <- Flag(5 | nominal), Need(e), EName(e, n), !HasLocal(e), !ParamHit(e), !HasField(e),
-    //     EAt(e, s, _), SymOwner(s, o).
+    //     EAt(e, s, _), (SymOwner(s, o) or SymOwner(s, t), Outer(t, o)).
     let unknown = (inp.e_name.iter())
         .filter(|&&(e, n)| (k.cxx || k.nominal) && needed(&e) && bare_name(e) && !is_type_name(n));
     for &(e, n) in unknown {
         let at = e_at.get(&e).into_iter();
-        ask.extend(at.flat_map(|&(s, _)| owner_of(s)).map(|o| (o, n)));
+        let own = at.flat_map(|&(s, _)| owner_of(s));
+        ask.extend(own.flat_map(|o| {
+            let around = outers.get(&o).into_iter().flatten().copied();
+            std::iter::once(o).chain(around).map(|o| (o, n))
+        }));
     }
     // Java: the types a bare call may be on, until one of them is seen to have the member.
     // Ask(t, m) <- Flag(types), Lex(c, ts, is), CallName(c, m), !(x in ts + is, HasM(x, m)),

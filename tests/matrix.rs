@@ -20044,6 +20044,108 @@ struct Screen: View {
             Out("Low5.only", "Svc2.java: go():2"),
         ],
     },
+    // Java: an inner class reads the field its outer class inherits as that class binds it, a
+    // narrower bound on the way down counts, and a method's type parameter hides a class.
+    Case {
+        lang: "java-inner-class-inherited-type-parameter",
+        files: &[
+            (
+                "p/Svc.java",
+                "package p;\npublic class Svc { public void go() {} }\n",
+            ),
+            (
+                "p/Svc2.java",
+                "package p;\npublic class Svc2 extends Svc { public void go() {} }\n",
+            ),
+            (
+                "p/Svc3.java",
+                "package p;\npublic class Svc3 extends Svc2 { public void go() {} }\n",
+            ),
+            (
+                "p/Top.java",
+                "package p;\npublic class Top<T extends Svc> { protected T val; }\n",
+            ),
+            (
+                "p/Mid.java",
+                "package p;\npublic class Mid extends Top<Svc2> { }\n",
+            ),
+            (
+                "p/Low.java",
+                "package p;\npublic class Low extends Mid {\n  class I { void b() { val.go(); } }\n  static class SN<T extends Svc2> extends Top<T> { void s() { this.val.go(); } }\n}\n",
+            ),
+            (
+                "p/X.java",
+                "package p;\nclass X extends Low.SN<Svc3> { class Y { void y() { (val).go(); } } }\n",
+            ),
+            (
+                "p/M.java",
+                "package p;\nclass Ent { void save() {} }\nclass Ent2 { void save() {} }\nclass M {\n  <Ent extends Ent2> void m(Ent e) { e.save(); }\n  <T extends Ent2> void l(java.util.List<T> l) { l.get(0).save(); }\n}\n",
+            ),
+            (
+                "p/N.java",
+                "package p;\nclass Out<T extends Svc> { T a;\n  class In<T> { T b; void i() { b.go(); } }\n  class In2 { void i2() { a.go(); } }\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("Svc2.go", "class I { void b()", "exact: Svc2"),
+            Has("Svc2.go", "this.val.go()", "exact: Svc2"),
+            Has("Svc3.go", "(val).go()", "exact: Svc3"),
+            Has("Svc.go", "a.go()", "exact: Svc"),
+            Not("Svc.go", "b.go()", "exact"),
+            Has("Ent2.save", "e.save()", "exact: Ent2"),
+            Not("Ent.save", "e.save()", ""),
+            Has("Ent2.save", "l.get(0).save()", "probable: Ent2"),
+        ],
+    },
+    // Kotlin: a type nested in `Item` is no twin of its package: `Item.Account` beside an imported
+    // `a.Account`, and two sealed classes of one package with a `Loading` each.
+    Case {
+        lang: "kotlin-nested-type-twins",
+        files: &[
+            (
+                "a/Account.kt",
+                "package a\ndata class Account(val displayName: String)\n",
+            ),
+            (
+                "b/Ui.kt",
+                "package b\nimport a.Account\nsealed class Item { data class Account(val displayName: String) : Item() }\nclass R {\n  fun x(i: Item.Account) = i.displayName\n  fun z(i: Account) = i.displayName + \"z\"\n}\n",
+            ),
+            (
+                "b/States.kt",
+                "package b\nsealed class Feed { class Loading : Feed() { fun show() {} }\n  fun own(l: Loading) { l.show() } }\nsealed class Mail { class Loading : Mail() { fun show() {} } }\nfun f(l: Mail.Loading) { println(l.show()) }\n",
+            ),
+            (
+                "c/Star.kt",
+                "package c\nimport b.Mail.*\nimport b.Feed.Loading as FeedLoading\nfun star(l: Loading) { val s = l.show() }\nfun alias(l: FeedLoading) { val a = l.show() }\n",
+            ),
+            (
+                "c/Sub.kt",
+                "package c\nimport b.Item\nclass Sub : Item() { fun sub(i: Account) = i.displayName + \"sub\" }\n",
+            ),
+        ],
+        checks: &[
+            Has(
+                "Item.Account.displayName",
+                "fun x(i",
+                "exact: access: b.Item.Account",
+            ),
+            Not("Item.Account.displayName", "\"z\" |", ""),
+            Has("Item.Account.displayName", "\"sub\"", "exact"),
+            Has(
+                "a/Account.kt Account.displayName",
+                "\"z\"",
+                "exact: access: a.Account",
+            ),
+            Not("a/Account.kt Account.displayName", "fun x(i |", ""),
+            Has("Feed.Loading.show", "fun own(", "exact"),
+            Has("Feed.Loading.show", "val a =", "exact"),
+            Not("Feed.Loading.show", "println(l.show()) |", ""),
+            Not("Feed.Loading.show", "val s = |", ""),
+            Has("Mail.Loading.show", "println(l.show())", "exact"),
+            Has("Mail.Loading.show", "val s =", "exact"),
+            Not("Mail.Loading.show", "val a = |", ""),
+        ],
+    },
     // C++: a repository's own `begin()` gives no iterator, its `create()` no smart pointer.
     Case {
         lang: "cpp-callee-own-names",
@@ -23821,11 +23923,7 @@ class Box<V extends Node> { List<V> all; void each() { all.forEach(b -> b.hit())
                 "x -> x.hit()",
                 "probable: receiver of unknown type",
             ),
-            Has(
-                "Node.hit",
-                "b -> b.hit()",
-                "probable: receiver of unknown type",
-            ),
+            Has("Node.hit", "b -> b.hit()", "probable: Node (element)"),
             Out("Uses.views", "Node.hit():2"),
             Out("Uses.entries", "Node.hit():2"),
             Out("Uses.keys", "Node.hit():2"),

@@ -1212,6 +1212,8 @@ pub struct Generics {
     /// `class UserService extends BaseService<User, Long>`: type, supertype, type arguments
     /// (empty for a non-generic supertype, so plain inheritance is recorded too).
     pub supers: Vec<(String, String, Vec<String>)>,
+    /// Java: a type, its type parameter and the parameter's bound (`SN<T extends Svc>`).
+    pub param_bounds: Vec<(String, String, String)>,
     /// Rust: symbol index, a type parameter in scope there (its own or its `impl`'s), its first
     /// non-callable bound (read by the receiver rules, `resolve/rules.rs`).
     pub sym_bounds: Vec<(usize, String, String)>,
