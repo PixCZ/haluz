@@ -796,6 +796,9 @@ impl QuerySession {
 pub(super) const MAX_RULE_ROUNDS: usize = 8;
 /// Most files the rules' rounds load in all (the owner's declarations come first).
 pub(super) const MAX_RULE_FILES: usize = 2_000;
+/// Rust: with more calls of the name than this in files loaded only for a declaration, those calls
+/// load no further files (`new`: tens of thousands on Zed, 5 s a query).
+const MAX_SIDE_CALLS: usize = 1_000;
 
 /// `struct A`, `type A =`, `fn a`, `use x::B as A`, and impls for `A` (`impl<T> A<T>`,
 /// `impl X for A`); `as_trait` also `impl A for X`, the implementors of a trait `A`.
@@ -934,6 +937,9 @@ impl QuerySession {
         let mut ctx_memo = HashMap::new();
         let mut loaded = seeds.len();
         let mut dart_seen = HashSet::new();
+        let first: Option<HashSet<PathBuf>> =
+            (rust && only.asks.is_none()).then(|| self.files.keys().cloned().collect());
+        let mut settled = false;
         // Dart: a run that types receivers reads the asked files, what they see and what it
         // looks up, not every file the query loaded (generated ones hold thousands of members).
         let mut scope: Option<HashSet<PathBuf>> = (only.asks)
@@ -949,6 +955,15 @@ impl QuerySession {
                 })
                 .map(|(p, _)| p.clone())
                 .collect();
+            // Past `MAX_SIDE_CALLS` only the first files' calls ask for declarations; the others
+            // are judged once at the end, with what is loaded by then.
+            let judged = first.as_ref().filter(|j| {
+                let side = (self.files.iter())
+                    .filter(|(p, f)| f.lang == LangId::Rust && !j.contains(*p))
+                    .flat_map(|(_, f)| f.calls.iter().chain(&f.method_refs))
+                    .filter(|c| c.callee_name == symbol);
+                !settled && side.count() > MAX_SIDE_CALLS
+            });
             let ctx = self.rule_file_ctx(&paths, &mut ctx_memo);
             let facts: Vec<(&FileFacts, &str)> = (paths.iter())
                 .filter_map(|p| {
@@ -1013,6 +1028,7 @@ impl QuerySession {
             };
             let o = rules::Only {
                 ctx: &ctx,
+                judged,
                 pin: matches!(lang, LangId::Java | LangId::CSharp).then_some(&pin),
                 // (Java: `impact` lists the calls a new signature breaks.)
                 fits: (lang == LangId::CSharp || lang == LangId::Java && !only.any_count)
@@ -1049,8 +1065,11 @@ impl QuerySession {
                 .filter(|_| lang == LangId::Go && only.asks.is_some())
                 .filter_map(|w| Some(w.strip_suffix(rules::LIB)?.strip_suffix('@')?.to_string()))
                 .collect::<Vec<_>>();
+            // The last run still asks who else declares the name: until such a type is loaded, a
+            // call on an untyped receiver is listed.
+            let wanted = |w: &String| ident(w) && (!settled || w == symbol);
             let mut new: Vec<String> = (wants.into_iter().chain(unread_go))
-                .filter(|w| ident(w) && asked.insert(w.clone()))
+                .filter(|w| wanted(w) && asked.insert(w.clone()))
                 .collect();
             // Java: Lombok declares `XBuilder` and `XBuilderImpl` with the class `X`.
             if lang == LangId::Java {
@@ -1065,7 +1084,7 @@ impl QuerySession {
                 new.extend(bases);
             }
             let new_aliases: Vec<String> = (aliases.into_iter())
-                .filter(|w| ident(w) && !asked.contains(w) && asked_alias.insert(w.clone()))
+                .filter(|w| wanted(w) && !asked.contains(w) && asked_alias.insert(w.clone()))
                 .collect();
             let mut missing: Vec<PathBuf> = Vec::new();
             if !new.is_empty() || !new_aliases.is_empty() {
@@ -1091,6 +1110,10 @@ impl QuerySession {
                 self.rules_cut = true;
             }
             if missing.is_empty() {
+                if judged.is_some() {
+                    settled = true;
+                    continue;
+                }
                 return (hits, unresolved);
             }
             loaded += missing.len();
@@ -1172,6 +1195,7 @@ impl QuerySession {
             home: None,
             langs: &[],
             headers: false,
+            judged: None,
             meant: None,
             named: None,
             pin: None,

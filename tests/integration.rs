@@ -10102,6 +10102,98 @@ fn implied_rust_calls_are_searched_for_trait_impls_only() {
     assert!(out.contains("additional matching file(s)"), "{out}");
 }
 
+/// Many calls of the name in a file loaded only for a declaration ask for no more files: they loaded
+/// the files of the next types, and so on through the repository (`Loader.new` on Zed: 5 s).
+#[test]
+fn calls_in_files_loaded_for_a_declaration_load_no_more() {
+    let fx = TempFixture::new("rust_judged_files");
+    fx.write(
+        "src/loader.rs",
+        "use crate::t0::T0;\npub struct Loader;\nimpl Loader { pub fn new() -> Loader { T0::new(); Loader } }\npub fn f() { Loader::new(); }\n",
+    );
+    // More files naming `new` than are all parsed for it.
+    for i in 0..310 {
+        let n = i + 1;
+        fx.write(
+            &format!("src/t{i}.rs"),
+            &format!(
+                "use crate::t{n}::T{n};\npub struct T{i};\nimpl T{i} {{ pub fn new() {{ {} }} }}\n",
+                format!("T{n}::new(); ").repeat(if i == 0 { 1001 } else { 1 })
+            ),
+        );
+    }
+    let out = run_explore(fx.path(), "Loader.new");
+    assert!(out.contains("1 def(s), 1 call(s)"), "{out}");
+    assert!(out.contains("src/loader.rs:4 in `f`"), "{out}");
+    // `T0::new` here and the calls in `t0.rs`, loaded for `T0`; `t1.rs` and on stay unread.
+    assert!(out.contains("filtered 1002 other"), "{out}");
+}
+
+/// Such a call is still judged, with the declarations loaded by then.
+#[test]
+fn calls_in_files_loaded_for_a_declaration_are_judged() {
+    let fx = TempFixture::new("rust_judged_last");
+    fx.write(
+        "src/pool.rs",
+        "pub struct Loader;\nimpl Loader { pub fn open(&self) {} }\npub struct Pool;\nimpl Pool { pub fn get(&self) -> Loader { Loader } }\n",
+    );
+    fx.write(
+        "src/session.rs",
+        &format!(
+            "use crate::pool::Pool;\npub struct Session {{ pool: Pool }}\nimpl Session {{ pub fn open(&self) {{ self.pool.get().open(); }} }}\nfn g(p: &std::path::Path) {{ {} }}\n",
+            "p.open(); ".repeat(1001)
+        ),
+    );
+    fx.write(
+        "src/app.rs",
+        "use crate::pool::Loader;\nuse crate::session::Session;\nfn f(l: Loader, s: Session) { l.open(); s.open(); }\n",
+    );
+    for i in 0..310 {
+        fx.write(
+            &format!("src/f{i}.rs"),
+            &format!("pub fn f{i}(p: &std::path::Path) {{ p.open(); }}\n"),
+        );
+    }
+    let out = run_explore(fx.path(), "Loader.open");
+    assert!(out.contains("src/app.rs:3 in `f`"), "{out}");
+    assert!(out.contains("src/session.rs:3 in `Session.open`"), "{out}");
+}
+
+/// Judging them last still loads who else declares the name: until such a type is known, every call
+/// on an untyped receiver is listed.
+#[test]
+fn calls_judged_last_on_untyped_receivers_are_not_listed() {
+    let fx = TempFixture::new("rust_judged_untyped");
+    fx.write(
+        "src/loader.rs",
+        "pub struct Loader;\nimpl Loader { pub fn open(&self) {} }\n",
+    );
+    fx.write(
+        "src/door.rs",
+        "pub struct Door;\nimpl Door { pub fn open(&self) {} }\n",
+    );
+    fx.write(
+        "src/session.rs",
+        &format!(
+            "pub struct Session;\nfn g() {{ let p = ext::make(); {} }}\n",
+            "p.open(); ".repeat(1001)
+        ),
+    );
+    fx.write(
+        "src/app.rs",
+        "use crate::loader::Loader;\nuse crate::session::Session;\nfn f(l: Loader, s: Session) { l.open(); s.open(); }\n",
+    );
+    for i in 0..310 {
+        fx.write(
+            &format!("src/f{i}.rs"),
+            &format!("pub fn f{i}(p: &std::path::Path) {{ p.open(); }}\n"),
+        );
+    }
+    let out = run_explore(fx.path(), "Loader.open");
+    assert!(out.contains("1 def(s), 1 call(s)"), "{out}");
+    assert!(out.contains("1001 on a receiver of unknown type"), "{out}");
+}
+
 /// Every call of a chain carries the links before it: reading them again per call made a chain
 /// of n links cost n^2 expressions in the receiver rules (minutes at n = 4000).
 #[test]

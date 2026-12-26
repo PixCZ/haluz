@@ -1,6 +1,6 @@
 //! Stratified Datalog fixpoint solver over `datafrog` relations.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use datafrog::{Iteration, Relation};
 
@@ -1911,6 +1911,17 @@ pub(super) fn solve(
                     .iter()
                     .any(|&(o, mm, _)| mm == m && owners.contains(&o))
         };
+        // The traits to replace and the calls through them, found once: most sites here are plain
+        // `Foo::new(x)`, tens of thousands of them.
+        let traits: HashSet<Id> = (recv_ty.iter().map(|&(_, t)| t))
+            .filter(|&t| set(&trait_def, t))
+            .collect();
+        let replaced: HashSet<Id> = traits.into_iter().filter(|&t| !assoc_fn(t)).collect();
+        let through: HashSet<Id> = (recv_ty.iter())
+            .filter(|(_, t)| replaced.contains(t))
+            .map(|&(c, _)| c)
+            .collect();
+        let mut own: BTreeMap<Id, Vec<Id>> = BTreeMap::new();
         let names: HashMap<Id, Id> = inp.e_name.iter().copied().collect();
         for &(e, a) in inp.ufcs.iter() {
             let is_path = names
@@ -1923,15 +1934,13 @@ pub(super) fn solve(
             if !is_path || heads.is_empty() {
                 continue;
             }
-            for c in get(&recv_by_e, e) {
-                let before = recv_ty.len();
-                recv_ty.retain(|&(rc, tr)| rc != c || !set(&trait_def, tr) || assoc_fn(tr));
-                if recv_ty.len() != before {
-                    ufcs_call.insert(c);
-                    recv_ty.extend(heads.iter().map(|&h| (c, h)));
-                }
+            for c in get(&recv_by_e, e).filter(|c| through.contains(c)) {
+                own.entry(c).or_default().extend(&heads);
             }
         }
+        recv_ty.retain(|(c, t)| !(replaced.contains(t) && own.contains_key(c)));
+        recv_ty.extend((own.iter()).flat_map(|(&c, hs)| hs.iter().map(move |&h| (c, h))));
+        ufcs_call.extend(own.into_keys());
     }
     // Rust: user `Deref`. `Steps(x0, mem, call)`: the types noted on the way from `x0` to the
     // first that has `mem` (a method, or a field when `call` is false), and that owner (none:

@@ -198,6 +198,9 @@ pub(super) struct Only<'a> {
     /// [`decided`]).
     pub(super) langs: &'a [LangId],
     pub(super) headers: bool,
+    /// Rust: the only files whose calls are judged, while declarations of a common name's
+    /// receivers load (`MAX_SIDE_CALLS`).
+    pub(super) judged: Option<&'a HashSet<PathBuf>>,
     /// The twin the query names (`billing.Client.send`): its home, a C++ namespace.
     pub(super) meant: Option<&'a str>,
     /// The declarations of the owner's twin the query names, when it names one.
@@ -407,6 +410,12 @@ pub(super) fn callers<'a>(
         let mut hot = vec![false; f.symbols.len()];
         let listed: Vec<(usize, &CallSite)> = match asks {
             Some(_) => asked.remove(f.path.as_path()).unwrap_or_default(),
+            None if only
+                .and_then(|o| o.judged)
+                .is_some_and(|j| !j.contains(&f.path)) =>
+            {
+                Vec::new()
+            }
             None => (f.calls.iter().chain(&f.method_refs).enumerate())
                 .filter(|(i, c)| (*i < f.calls.len() || judged(c)) && site(c))
                 .collect(),

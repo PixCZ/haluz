@@ -395,6 +395,7 @@ impl QuerySession {
             home: home.as_deref(),
             langs,
             headers,
+            judged: None,
             meant,
             named: named.as_deref(),
             pin: None,
