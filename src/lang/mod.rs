@@ -516,11 +516,17 @@ fn collect_top_level_var(lang: LangId, node: Node<'_>, src: &[u8], out: &mut Vec
             let tag = (node.child_by_field_name("type"))
                 .filter(|t| t.child_by_field_name("body").is_some())
                 .and_then(|t| t.child_by_field_name("name"));
-            if plain
-                && let Some(name) = node
-                    .child_by_field_name("declarator")
-                    .filter(|d| d.kind() == "type_identifier")
-                    .filter(|d| tag.is_none_or(|t| node_text(t, src) != node_text(*d, src)))
+            // `typedef void (*handler)(int);`, `typedef int vec3[3];`; a pointer's is an alias of
+            // the type it points to.
+            let written = node.child_by_field_name("declarator");
+            let (mut name, mut own) = (written, false);
+            while let Some(d) = name.filter(|d| d.kind() != "type_identifier") {
+                own |= matches!(d.kind(), "function_declarator" | "array_declarator");
+                name = (d.child_by_field_name("declarator")).or_else(|| d.named_child(0));
+            }
+            if (own || plain && name == written)
+                && let Some(name) =
+                    name.filter(|d| tag.is_none_or(|t| node_text(t, src) != node_text(*d, src)))
             {
                 push(name, node, "");
             }
@@ -1937,6 +1943,24 @@ pub fn named_alias(
         );
         facts.generics.aliases.push(alias);
     }
+}
+
+/// `typealias Handler = (Int) -> Void` as a definition of its name.
+pub fn alias_def(
+    facts: &mut FileFacts,
+    node: Node<'_>,
+    name: &str,
+    owner: Option<&str>,
+    src: &[u8],
+) {
+    facts.symbols.push(SymbolDef {
+        name: name.to_string(),
+        owner_type: owner.map(str::to_string),
+        kind: SymbolKind::Variable,
+        signature: compact_signature(src, node, None),
+        span: node_span(node),
+        ..Default::default()
+    });
 }
 
 /// `new Storage(a)` / `&Storage{}` as a call to `Storage`, so a type query lists bare

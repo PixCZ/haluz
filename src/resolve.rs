@@ -37,6 +37,7 @@ mod java_types;
 mod kotlin;
 mod mentions;
 mod modes;
+pub(crate) use modes::has_spaced_key;
 mod modules;
 mod names;
 pub(crate) use names::spots;

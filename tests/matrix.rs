@@ -11215,8 +11215,8 @@ class SHost {
             Not("SBox.area", "s-for", "exact"),
             Not("SBox.area", "s-closure", "exact"),
             Not("SBox.area", "s-case", "exact"),
-            Has("area", "s-for", "unresolved"),
-            Has("area", "s-closure", "unresolved"),
+            Has("area", "s-for", "exact: SDisc (element)"),
+            Has("area", "s-closure", "exact: SDisc (element)"),
             Has("area", "s-case", "unresolved"),
         ],
     },
@@ -20679,6 +20679,130 @@ struct Screen: View {
                 "style=\"@style/Theme.App\"",
                 "exact: literal match",
             ),
+        ],
+    },
+    // A loop variable and a closure's parameter are what the collection holds; a pair of a dictionary is not.
+    Case {
+        lang: "swift element of a loop and a closure",
+        files: &[(
+            "a.swift",
+            "class Conn { func close() {} }\nclass Q { func run() {} }\nstruct Pair { var value: Conn }\nfunc l1(items: [Conn]) { for x in items { x.close() } }\nfunc l2(items: [String: Conn]) { for (k, x) in items { x.close() } }\nfunc l3(items: [Conn]) { for (i, x) in items.enumerated() { x.close() } }\nfunc l4(items: [Conn]?) { for x in items ?? [] { x.close() } }\nclass H { var cs: [Conn] = []; func h1() { cs.filter { $0.ok }.forEach { $0.close() } }\n  func h2() { self.cs.forEach { c in c.close() } } }\nfunc s1(xs: [Conn]) { ForEach(xs, id: \\.self) { c in c.close() } }\nfunc n1(d: [String: Pair]) { d.forEach { $0.value.close() }; for p in d { p.value.close() } }\nfunc n2(q: Q) { q.forEach { x in x.run() }; q.map { $0.run() } }\nfunc n3(xs: [Conn]) { xs.forEach { _ in other { $0.close() } } }\n",
+        )],
+        checks: &[
+            Has("Conn.close", "func l1", "exact: Conn (element)"),
+            Has("Conn.close", "func l2", "exact: Conn (element)"),
+            Has("Conn.close", "func l3", "exact: Conn (element)"),
+            Has("Conn.close", "func l4", "exact: Conn (element)"),
+            Has("Conn.close", "func h1", "exact: Conn (element)"),
+            Has("Conn.close", "func h2", "exact: Conn (element)"),
+            Has("Conn.close", "func s1", "exact: Conn (element)"),
+            Not("Conn.close", "func n1", ""),
+            Not("Conn.close", "func n3", ""),
+            Not("Q.run", "func n2", "exact"),
+        ],
+    },
+    // `typealias` of a type or of a function, asked for itself.
+    Case {
+        lang: "swift alias in a type is a definition with its usages",
+        files: &[(
+            "a.swift",
+            "class Conn {}\nclass S {\n  typealias Handler = Conn\n  func a(x: Handler) {}\n}\ntypealias Done = (Conn) -> Void\nfunc g(x: S.Handler, d: Done) {}\n",
+        )],
+        checks: &[
+            Def("Handler", "[S] `typealias Handler = Conn`"),
+            Has("Handler", "func a(x: Handler)", "exact: param"),
+            Has("S.Handler", "func g(", "exact"),
+            Def("Done", "`typealias Done = (Conn) -> Void`"),
+            Has("Done", "func g(", "exact: param"),
+        ],
+    },
+    // `type` members, asked for themselves.
+    Case {
+        lang: "scala alias in an object is a definition",
+        files: &[(
+            "a.scala",
+            "class Conn\nobject S {\n  type Handler = Conn\n  type Done = Conn => Unit\n  def a(x: Handler): Unit = ()\n}\nclass T { def g(d: S.Done): Unit = () }\n",
+        )],
+        checks: &[
+            Def("Handler", "[S] `type Handler = Conn`"),
+            Has("Handler", "def a(x: Handler)", "exact"),
+            Def("S.Done", "[S] `type Done = Conn => Unit`"),
+            Has("S.Done", "def g(d: S.Done)", "exact"),
+        ],
+    },
+    // `typedef void (*handler)(int);` had no definition, `typedef unsigned myint;` no usages.
+    Case {
+        lang: "c typedef lists its usages",
+        files: &[(
+            "a.c",
+            "typedef void (*handler)(int);\ntypedef unsigned int myint;\ntypedef int vec3[3];\nstruct s { handler h; vec3 v; };\nvoid a(myint y) {}\n",
+        )],
+        checks: &[
+            Def("handler", "`typedef void (*handler)(int);`"),
+            Has("handler", "struct s", "exact: field"),
+            Def("vec3", "`typedef int vec3[3];`"),
+            Has("myint", "void a(myint y)", "exact: param"),
+        ],
+    },
+    // An image has no text to search.
+    Case {
+        lang: "android image resource is found by its file name",
+        files: &[
+            ("app/src/main/res/drawable-hdpi/logo.png", "x\n"),
+            ("A.java", "class A { void c() { s(R.drawable.logo); } }\n"),
+        ],
+        checks: &[
+            Def(
+                "R.drawable.logo",
+                "app/src/main/res/drawable-hdpi/logo.png:1",
+            ),
+            Has(
+                "R.drawable.logo",
+                "s(R.drawable.logo)",
+                "exact: literal match",
+            ),
+        ],
+    },
+    // A pair, a repository's own collection, an optional's `map`, `a ?? b` and a metatype are no element.
+    Case {
+        lang: "swift elements that stay unknown",
+        files: &[(
+            "a.swift",
+            "class Conn { func close() {}; static func make() {} }\nclass Disc { func close() {} }\nclass Sub: Conn { override func close() {} }\nclass Pair { var value: Conn; func close() {} }\nstruct Box<T> { var values: [Disc]; func forEach(_ f: (Disc) -> Void) {} }\nextension Array { func close() {} }\nfunc k1(d: Dictionary<Disc, Conn>) { for (k, _) in d { k.close() } }\nfunc k2(d: Dictionary<Disc, Conn>) { d.forEach { k, v in k.close() } }\nfunc k3(d: Dictionary<String, Pair>) { d.forEach { $0.value.close() } }\nfunc k4(d: [String: Pair]) { for (i, p) in d.enumerated() { p.value.close() } }\nfunc b1(b: Box<Conn>) { b.forEach { $0.close() } }\nfunc b2(b: Box<Conn>) { for x in b.values { x.close() } }\nfunc o1(d: [String: [Conn]]) { d[\"a\"].map { $0.close() } }\nfunc o2(xs: [Conn]?) { xs.map { $0.close() } }\nfunc s1(s: Sub?, b: Conn) { (s ?? b).close() }\nfunc t1(d: [Conn.Type]) { for t in d { t.make() } }\nfunc g1(xs: [Conn]?) { xs?.map { $0.close() } }\nfunc g2(xs: [Conn]) { xs.map { $0.close() } }\nfunc g3(d: Dictionary<String, Conn>) { for (k, v) in d { v.close() } }\n",
+        )],
+        checks: &[
+            Out("Conn.close", "- a.swift:7, 8, 9, 10, 11, 12, 13, 14 (+1)"),
+            Out("Conn.close", "3 call(s)"),
+            Has("Conn.close", "func g1", "exact: Conn (element)"),
+            Has("Conn.close", "func g2", "exact: Conn (element)"),
+            Has("Conn.close", "func g3", "exact: Conn (element)"),
+            Not("Sub.close", "func s1", "exact"),
+            Out("Conn.make", "- a.swift:16"),
+        ],
+    },
+    // The type's own members and callees are listed, the alias as one more definition.
+    Case {
+        lang: "swift alias beside a type of its name keeps the members",
+        files: &[(
+            "a.swift",
+            "struct Stream {\n  let event: Int\n  func cancel() { stop() }\n  func stop() {}\n}\nclass Task1 { typealias Stream = [Int] }\n",
+        )],
+        checks: &[
+            Out("Stream", "cancel:3"),
+            NoOut("Stream", "more members"),
+            Def("Stream", "`typealias Stream = [Int]`"),
+        ],
+    },
+    // `FooPtr` answers with `Foo` and its members.
+    Case {
+        lang: "c++ pointer typedef is still the type it names",
+        files: &[(
+            "a.cpp",
+            "struct Foo { void close(); };\ntypedef Foo *FooPtr;\nvoid a(FooPtr p) { p->close(); }\n",
+        )],
+        checks: &[
+            Out("FooPtr", "is an import alias of `Foo`"),
+            Out("FooPtr", "close:1"),
         ],
     },
     // C++: a repository's own `begin()` gives no iterator, its `create()` no smart pointer.

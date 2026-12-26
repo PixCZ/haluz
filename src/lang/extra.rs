@@ -9,9 +9,10 @@ use crate::ir::{
     TypeSource, normalize_type_name, split_top_level,
 };
 use crate::lang::{
-    bound_in, call_at, callback_param_locals, compact_signature, element_lambda_locals_in,
-    find_enclosing_scope, memo_receiver, named, named_alias, named_child_count, node_span,
-    node_text, past_prefix, reassign, type_alias_import, unwrap_parens, written_type,
+    alias_def, bound_in, call_at, callback_param_locals, compact_signature,
+    element_lambda_locals_in, find_enclosing_scope, memo_receiver, named, named_alias,
+    named_child_count, node_span, node_text, past_prefix, reassign, type_alias_import,
+    unwrap_parens, written_type,
 };
 use crate::text::is_ident;
 
@@ -961,7 +962,12 @@ pub(super) fn walk_swift(
                     type_alias_import(facts, name, target);
                 }
                 let scope = cur_type.and(node.parent());
+                let before = facts.generics.aliases.len();
                 named_alias(facts, node, name, target, scope);
+                // One of a named type outside of any type is an answer about that type.
+                if cur_type.is_some() || facts.generics.aliases.len() == before {
+                    alias_def(facts, node, name, cur_type, src);
+                }
             }
         }
         "class_declaration" | "protocol_declaration" => {
@@ -1142,7 +1148,30 @@ pub(super) fn walk_swift(
             let from = (node.child_by_field_name("collection"))
                 .or(ids.last().copied())
                 .map_or(node.start_byte(), |n| n.end_byte());
-            swift_bind(facts, cur_sym, &ids, source, from, node_span(node), src);
+            let span = node_span(node);
+            let of = node.child_by_field_name("collection");
+            let tuple = (node.child_by_field_name("item"))
+                .is_some_and(|p| node_text(p, src).starts_with('('));
+            match (&ids[..], of) {
+                ([_], Some(of)) if !tuple => {
+                    let source = source.or_else(|| Some(swift_element(of, src, false)));
+                    swift_bind(facts, cur_sym, &ids, source, from, span, src);
+                }
+                // `for (i, x) in xs.enumerated()`, `for (key, x) in dictionary`
+                ([i, x], Some(of)) => {
+                    let source = match swift_method(of, src) {
+                        Some((xs, "enumerated")) => swift_element(xs, src, false),
+                        _ => swift_element(of, src, true),
+                    };
+                    swift_bind(facts, cur_sym, &[*i], None, from, span, src);
+                    swift_bind(facts, cur_sym, &[*x], Some(source), from, span, src);
+                }
+                _ => {
+                    for id in &ids {
+                        swift_bind(facts, cur_sym, &[*id], source.clone(), from, span, src);
+                    }
+                }
+            }
         }
         "lambda_literal" => {
             let (at, scope) = (node.start_byte(), node_span(node));
@@ -1157,14 +1186,32 @@ pub(super) fn walk_swift(
                 }
             }
             let ty = node.child_by_field_name("type");
-            let params = ty.into_iter().flat_map(named);
-            for p in params
-                .flat_map(named)
-                .filter(|p| p.kind() == "lambda_parameter")
+            let given = swift_given(node, src);
+            let element = |i: usize| match &given {
+                Some((of, takes)) if takes.contains(&i) => Some(of.clone()),
+                _ => None,
+            };
+            if ty.is_none()
+                && let Some(sym) = cur_sym.and_then(|i| facts.symbols.get_mut(i))
             {
+                for (i, name) in ["$0", "$1"].into_iter().enumerate() {
+                    if node_text(node, src).contains(name) {
+                        let source = element(i).unwrap_or(TypeSource::Opaque);
+                        sym.locals.push(LocalBinding::new(name, at, scope, source));
+                    }
+                }
+            }
+            let params: Vec<Node<'_>> = (ty.into_iter().flat_map(named).flat_map(named))
+                .filter(|p| p.kind() == "lambda_parameter")
+                .collect();
+            // `dictionary.forEach { key, value in .. }` takes its one pair apart.
+            let apart = (given.as_ref()).is_some_and(|(_, takes)| **takes == [0]);
+            let apart = apart && params.len() > 1;
+            for (i, p) in params.into_iter().enumerate() {
                 let mut names: Vec<Node<'_>> = p.children_by_field_name("name", &mut c).collect();
                 let ty = names.pop_if(|n| n.kind() != "simple_identifier");
-                let source = ty.map(|t| TypeSource::Explicit(swift_type(t, src)));
+                let source = (ty.map(|t| TypeSource::Explicit(swift_type(t, src))))
+                    .or_else(|| element(i).filter(|_| !apart));
                 let name = names.pop();
                 swift_bind(facts, cur_sym, name.as_slice(), source, at, scope, src);
             }
@@ -1303,12 +1350,112 @@ fn swift_environment(property: Node<'_>, src: &[u8]) -> Option<TypeRef> {
     Some(TypeRef::from_raw(node_text(of, src).strip_suffix(".self")?))
 }
 
+/// `xs` and `map` of `xs.map(..)`.
+fn swift_method<'t, 's>(call: Node<'t>, src: &'s [u8]) -> Option<(Node<'t>, &'s str)> {
+    let of = (call.kind() == "call_expression").then(|| call.named_child(0))??;
+    let (on, name) = (
+        of.child_by_field_name("target")?,
+        of.child_by_field_name("suffix")?,
+    );
+    Some((on, node_text(name, src).trim_start_matches('.')))
+}
+
+/// `xs` of `xs ?? []`; what `a ?? b` is depends on both.
+fn swift_or_empty(node: Node<'_>) -> Option<Node<'_>> {
+    let other = node.child_by_field_name("if_nil")?;
+    matches!(other.kind(), "array_literal" | "dictionary_literal")
+        .then(|| node.child_by_field_name("value"))?
+}
+
+/// What a step over the collection `node` gives; `value`: of a dictionary its value, not a pair.
+fn swift_element(mut node: Node<'_>, src: &[u8], mut value: bool) -> TypeSource {
+    // Methods whose result holds the same elements.
+    const KEEP: &[&str] = &[
+        "dropFirst",
+        "dropLast",
+        "filter",
+        "lazy",
+        "prefix",
+        "reversed",
+        "shuffled",
+        "sorted",
+        "suffix",
+    ];
+    loop {
+        let suffix = |n: Node<'_>| {
+            let s = n.child_by_field_name("suffix")?;
+            Some(node_text(s, src).trim_start_matches('.'))
+        };
+        let inner = match node.kind() {
+            "nil_coalescing_expression" => swift_or_empty(node),
+            "tuple_expression" if named_child_count(Some(node)) == 1 => node.named_child(0),
+            "navigation_expression" if matches!(suffix(node), Some("values" | "lazy")) => {
+                value |= suffix(node) == Some("values");
+                node.child_by_field_name("target")
+            }
+            _ => (swift_method(node, src))
+                .filter(|(_, m)| KEEP.contains(m))
+                .map(|(on, _)| on),
+        };
+        let Some(inner) = inner else { break };
+        node = inner;
+    }
+    let of = swift_receiver(node, src);
+    if value {
+        return TypeSource::Receiver(ReceiverExpr::Element(Arc::new(of)));
+    }
+    TypeSource::ElementOf(of)
+}
+
+/// What closure `node` is given where it is the argument of a collection's method or of SwiftUI's
+/// `ForEach(xs) { .. }`: an element, as its parameters `.1`.
+fn swift_given(node: Node<'_>, src: &[u8]) -> Option<(TypeSource, &'static [usize])> {
+    let suffix = std::iter::successors(node.parent(), |n| n.parent())
+        .take(3)
+        .take_while(|n| {
+            matches!(
+                n.kind(),
+                "value_argument" | "value_arguments" | "call_suffix"
+            )
+        })
+        .find(|n| n.kind() == "call_suffix")?;
+    let call = suffix.parent()?;
+    let Some((on, method)) = swift_method(call, src) else {
+        let name = node_text(call.named_child(0)?, src);
+        let first = named(suffix.named_child(0)?).into_iter().next()?;
+        let plain = first.child_by_field_name("name").is_none();
+        let xs = first.child_by_field_name("value")?;
+        return (plain && xs != node && matches!(name, "ForEach" | "List"))
+            .then(|| (swift_element(xs, src, false), &[0][..]));
+    };
+    let takes: &[usize] = match method {
+        "allSatisfy" | "compactMap" | "contains" | "drop" | "filter" | "first" | "firstIndex"
+        | "flatMap" | "forEach" | "last" | "lastIndex" | "map" | "partition" | "prefix"
+        | "removeAll" => &[0],
+        "max" | "min" | "sort" | "sorted" => &[0, 1],
+        "reduce" => &[1],
+        _ => return None,
+    };
+    let mut of = swift_element(on, src, false);
+    // An optional's own `map` gives what it wraps: `infer.rs` looks at the declared type.
+    if let TypeSource::ElementOf(xs) = &mut of
+        && matches!(method, "map" | "flatMap")
+        && src.get(on.end_byte()) != Some(&b'?')
+        && !node_text(on, src).ends_with(['?', '!', ')'])
+    {
+        let whole = std::mem::replace(xs, ReceiverExpr::Unknown);
+        *xs = ReceiverExpr::call(Some(Arc::new(whole)), "map", 0);
+    }
+    Some((of, takes))
+}
+
 /// The receiver of a member: an expression of a form not read is `Unknown`, never none.
 fn swift_receiver(node: Node<'_>, src: &[u8]) -> ReceiverExpr {
     let parse = || {
         // `client!`, `(x as! Client)`
         let inner = match node.kind() {
             "postfix_expression" => node.child_by_field_name("target"),
+            "nil_coalescing_expression" => swift_or_empty(node),
             "tuple_expression" if named_child_count(Some(node)) == 1 => node.named_child(0),
             _ => None,
         };
@@ -3246,6 +3393,8 @@ fn chain_receiver(node: Node<'_>, src: &[u8], obj: &str, member: &str) -> Option
             t
         };
         out.push(t.to_string());
+        // Swift `$0`
+        let t = t.strip_prefix('$').filter(|n| n.len() == 1).unwrap_or(t);
         !t.is_empty() && t.chars().all(is_ident)
     }
     let mut chain = Vec::new();

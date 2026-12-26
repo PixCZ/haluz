@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::ir::split_top_level_by;
-use crate::resolve::MAX_PATH_WORDS;
+use crate::resolve::{MAX_PATH_WORDS, has_spaced_key};
 
 pub fn is_impact_query(query: &str) -> bool {
     let trimmed = query.trim();
@@ -75,7 +75,16 @@ pub fn parse_impact_query(
         }
         from = end + rest[end..].chars().next().map_or(0, char::len_utf8);
     }
+    // `common.New API key`: a key with spaces, where a configuration file has it.
+    let last = words
+        .iter()
+        .rposition(|&(from, _)| !rest[from..].starts_with("depth="));
+    let key = last.map_or("", |i| &rest[..words[i].1]);
     let mut at = 0;
+    if has_spaced_key(root, key) {
+        targets.push(ImpactInput::Symbol(key.to_string()));
+        at = last.map_or(0, |i| i + 1);
+    }
     while let Some(&(from, end)) = words.get(at) {
         // `db/Stored Procedures/a.sql:4-5`: the longest run of words that names an existing file.
         let run = (at + 1..words.len().min(at + MAX_PATH_WORDS))

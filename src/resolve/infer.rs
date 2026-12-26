@@ -182,8 +182,16 @@ impl QuerySession {
                 let declared = |this: &Self, r: &ReceiverExpr| {
                     this.receiver_declared_type(call.scope(facts), r)
                 };
+                // Swift: a type of the repository holds what it says, not its type argument.
+                let own = facts.lang == LangId::Swift
+                    && declared(self, inner).is_some_and(|raw| {
+                        !raw.starts_with('[') && self.in_repo(facts, &TypeRef::from_raw(&raw).base)
+                    });
                 // A dictionary yields its value type, a collection its element.
-                if let Some(raw) = declared(self, recv) {
+                if let Some(raw) = declared(self, recv).filter(|_| !own) {
+                    if facts.lang == LangId::Swift && raw.ends_with(".Type") {
+                        return None;
+                    }
                     return Some((
                         self.pinned_type(facts, &TypeRef::from_raw(&raw), None),
                         "element".to_string(),
@@ -880,6 +888,26 @@ impl QuerySession {
             }
             TypeSource::ElementOf(receiver) => {
                 let dummy_call = CallSite::new(String::new(), at.owner, at.sym, 0, at.byte);
+                if facts.lang == LangId::Swift {
+                    let (of, on_optional) = match receiver {
+                        ReceiverExpr::CallChain {
+                            receiver: Some(of),
+                            method,
+                            ..
+                        } if method == "map" => (of.as_ref(), true),
+                        _ => (receiver, false),
+                    };
+                    let raw = self.receiver_declared_type(at, of)?;
+                    // `dictionary["a"]` is an optional too.
+                    let looked_up = matches!(of, ReceiverExpr::Element(d)
+                        if (self.receiver_declared_type(at, d)).is_none_or(|d| swift_pairs(&d)));
+                    // A step over `[K: V]` gives a pair, which has no type to name.
+                    if swift_pairs(&raw) || on_optional && (looked_up || raw.ends_with('?')) {
+                        return None;
+                    }
+                    let of = ReceiverExpr::Element(Arc::new(of.clone()));
+                    return self.resolve_receiver_type(facts, &dummy_call, &of, depth + 1);
+                }
                 if let Some(raw) = self.receiver_declared_type(at, receiver) {
                     // `foreach (var kv in dict)`: a pair whose `.Key`/`.Value` `resolve_field_type`
                     // reads.
@@ -2324,6 +2352,13 @@ pub(super) fn map_value(raw: &str) -> Option<&str> {
         [_, v] if map => Some(v.trim()),
         _ => None,
     }
+}
+
+/// Whether Swift's `raw` is a dictionary.
+fn swift_pairs(raw: &str) -> bool {
+    let raw = raw.trim_end_matches(['?', '!']);
+    raw.starts_with("Dictionary<")
+        || (raw.strip_prefix('[')).is_some_and(|l| split_top_level(l, ':').len() > 1)
 }
 
 /// One indexing step: a dictionary's value, a collection's first type argument or an array's

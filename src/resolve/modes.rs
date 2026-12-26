@@ -4,6 +4,8 @@
 use super::sql::{sql_change, sql_statements};
 use super::*;
 use crate::lang::web::is_component;
+use crate::search::cancelled;
+use crate::vfs::walk_builder;
 
 /// Android's resource kinds whose resource is a whole file, by its directory under `res/`.
 const RES_DIRS: &[&str] = &[
@@ -35,6 +37,14 @@ pub(super) fn spaced_key(query: &str) -> Option<&str> {
     (!path.is_empty() && path.chars().all(parts)).then(|| &query.trim()[path.len() + 1..])
 }
 
+/// Whether a configuration file under `root` has the key with spaces `query`.
+pub(crate) fn has_spaced_key(root: &Path, query: &str) -> bool {
+    spaced_key(query).is_some()
+        && QuerySession::new(root.to_path_buf())
+            .config_key_lookup(query, query, 1, false)
+            .is_ok_and(|found| found.is_some_and(|f| f.total_defs > 0))
+}
+
 /// Android's `R.string.title`, in XML `@string/title`, as `string.title`.
 pub(super) fn android_resource(query: &str) -> Option<String> {
     const IN_FILES: &[&str] = &[
@@ -46,6 +56,23 @@ pub(super) fn android_resource(query: &str) -> Option<String> {
         None => q.strip_prefix("R.")?.split_once('.')?,
     };
     (IN_FILES.contains(&kind) || RES_DIRS.contains(&kind)).then(|| format!("{kind}.{name}"))
+}
+
+/// `typedef int id_t;`, `using Id = int;`, Swift's and Scala's nested `typealias Id = Int`.
+fn is_alias(sym: &SymbolDef) -> bool {
+    let mut words = sym.signature.split_whitespace();
+    let keyword = |w: &str| {
+        [
+            "typedef",
+            "using",
+            "typealias",
+            "type",
+            "opaque",
+            "associatedtype",
+        ]
+        .contains(&w)
+    };
+    sym.kind == SymbolKind::Variable && words.by_ref().take(3).any(keyword)
 }
 
 impl QuerySession {
@@ -151,6 +178,7 @@ impl QuerySession {
                 // A `describe('UserService')` test block is titled by the type but owns nothing;
                 // `ALTER TABLE orders ..` is the table's.
                 d.def.kind == SymbolKind::Test
+                    || is_alias(&d.def)
                     || self.is_sql_alter(d)
                     || d.def
                         .owner_type
@@ -260,7 +288,8 @@ impl QuerySession {
         // The type's own uses, whatever else shares its name (`Order Order { get; }`, a method
         // `Handler()`, a UI component), and those of a type no file defines any more (deleted with
         // its file). Its calls (`new X()`, `X()`) the search above judged.
-        if !type_defs.is_empty() || sym_defs.is_empty() {
+        // So with an alias, a type kept as a symbol (`typedef unsigned id_t;`).
+        if !type_defs.is_empty() || sym_defs.iter().all(|d| is_alias(&d.def)) {
             if !type_defs.is_empty() {
                 candidates.extend(self.mapper_xml_files(&candidates, ident));
             }
@@ -822,9 +851,13 @@ impl QuerySession {
         if !RES_DIRS.contains(&kind) {
             return Ok(Vec::new());
         }
-        // shortcut: an image or font (`res/drawable/logo.png`) is not found; list file names,
-        // not contents, if they are asked for.
-        let files = find_candidate_files(&self.root, "<", &["xml"], usize::MAX)?.files;
+        // An image or a font too, which no search of contents reaches.
+        let mut files: Vec<PathBuf> = walk_builder(&self.root, false)
+            .build()
+            .take_while(|_| !cancelled())
+            .filter_map(|e| Some(e.ok()?.into_path()))
+            .collect();
+        files.sort();
         let named = |p: &&PathBuf| {
             let dir = |p: Option<&Path>| p?.file_name()?.to_str().map(str::to_string);
             let of = dir(p.parent()).is_some_and(|d| d.split('-').next() == Some(kind));

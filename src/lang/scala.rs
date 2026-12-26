@@ -8,9 +8,9 @@ use crate::ir::{
     SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, TypeUse, normalize_type_name,
 };
 use crate::lang::{
-    compact_signature, compact_text, constructor_call, field_chain, find_enclosing_scope,
-    memo_receiver, method_ref, named, named_alias, named_child_count, named_params, node_span,
-    node_text, parse_literal, unwrap_parens, written_type,
+    alias_def, compact_signature, compact_text, constructor_call, field_chain,
+    find_enclosing_scope, memo_receiver, method_ref, named, named_alias, named_child_count,
+    named_params, node_span, node_text, parse_literal, unwrap_parens, written_type,
 };
 
 pub(super) fn extract(tree: &Tree, source: &[u8], facts: &mut FileFacts) {
@@ -282,6 +282,9 @@ fn walk(
         | "modifiers" => return,
         "type_definition" => {
             let of = |field: &str| node.child_by_field_name(field);
+            if let Some(n) = of("name") {
+                alias_def(facts, node, node_text(n, src), cur_type, src);
+            }
             if let (Some(n), Some(t), None) = (of("name"), of("type"), of("type_parameters")) {
                 let around = node.parent().filter(|_| cur_type.is_some());
                 named_alias(facts, node, node_text(n, src), node_text(t, src), around);

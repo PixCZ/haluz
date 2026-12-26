@@ -4376,3 +4376,21 @@ fn go_same_named_constructors_keep_the_implementor_site() {
     );
     assert!(text.contains("app/app.go:13 `Mem`"), "{text}");
 }
+
+// `common.New API key` is one key where a configuration file has it, not three symbols.
+#[test]
+fn a_typed_key_with_spaces_is_one_target() {
+    let json = "{\n  \"common\": {\n    \"New API key\": \"New\"\n  }\n}\n";
+    let ts = "export function l4(t: any) { return t(\"common.New API key\"); }\n";
+    let files = [
+        ("en.json", Some(json), Some(json)),
+        ("a.ts", Some(ts), Some(ts)),
+    ];
+    let (_, _, text) = impact_sides(
+        "key_with_spaces",
+        &files,
+        "impact common.New API key depth=1",
+    );
+    assert!(text.contains("## Target: `common.New API key`"), "{text}");
+    assert!(text.contains("a.ts:1 `l4`"), "{text}");
+}

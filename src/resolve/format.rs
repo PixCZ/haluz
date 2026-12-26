@@ -88,9 +88,12 @@ impl ExploreResult {
             let _ = writeln!(out, "> Note: {note}");
         }
 
-        // `ALTER TABLE orders ..` beside the table: what it changes, not a member.
+        // `ALTER TABLE orders ..` beside the table: what it changes, not a member; so with another
+        // type's `typealias Stream = [Int]` beside the type `Stream`.
         let (altered, members): (Vec<_>, Vec<_>) = (self.defs.iter()).partition(|d| {
-            d.kind == "variable" && d.owner_type.is_none() && is_sql_path(Path::new(&d.path))
+            d.kind == "variable"
+                && (d.owner_type.is_none() && is_sql_path(Path::new(&d.path))
+                    || self.types.iter().any(|t| t.name == d.name))
         });
         if !self.types.is_empty()
             || (!self.defs.is_empty() && self.result_kind != ResultKind::TypeUsages)
@@ -629,7 +632,13 @@ impl QuerySession {
         let defs = found.defs;
         let is_type_query = found.kind == ResultKind::TypeUsages;
         let altered = (defs.iter())
-            .filter(|d| is_type_query && self.is_sql_alter(d))
+            .filter(|d| {
+                let twin = |d: &MatchedDef| {
+                    d.def.kind == SymbolKind::Variable
+                        && (found.type_defs.iter()).any(|(_, t)| t.name == d.def.name)
+                };
+                is_type_query && (self.is_sql_alter(d) || twin(d))
+            })
             .count();
         let mut total_lines = 0usize;
         let (mut defs, mut type_defs, mut calls) = (
