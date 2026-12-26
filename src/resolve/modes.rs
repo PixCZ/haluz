@@ -21,6 +21,11 @@ const RES_DIRS: &[&str] = &[
     "color",
 ];
 
+/// Matches the resource name `name`, whose dots the code writes as `_`.
+fn res_pattern(name: &str) -> String {
+    regex_escape(&name.replace('.', "_")).replace('_', "[._]")
+}
+
 /// The last part of a key with spaces, `New API key` of `common.New API key`: the text after the
 /// first word's dots, so a key's own `.` (`common.Sure? Yes.`) stays in it.
 pub(super) fn spaced_key(query: &str) -> Option<&str> {
@@ -678,13 +683,20 @@ impl QuerySession {
             return Ok(None);
         }
         let last = spaced.unwrap_or_else(|| q.rsplit('.').next().unwrap_or(q));
+        // `R.style.Theme_App` is `<style name="Theme.App">`.
+        let (pat, flat) = match android.is_some() {
+            true => {
+                let name = q.split_once('.').map_or(q, |(_, n)| n);
+                (res_pattern(name), q.replace('.', "_"))
+            }
+            false => (regex_escape(last), String::new()),
+        };
         let exts: Vec<&str> = crate::lang::all_languages()
             .iter()
             .filter(|l| l.id.is_config())
             .flat_map(|l| l.extensions.iter().copied())
             .collect();
-        let scan =
-            find_candidate_files_in(&self.root, &regex_escape(last), &exts, MAX_SCAN_FILES, true)?;
+        let scan = find_candidate_files_in(&self.root, &pat, &exts, MAX_SCAN_FILES, true)?;
         self.load_files_parallel(&scan.files);
         let mut defs: Vec<MatchedDef> = Vec::new();
         let mut calls: Vec<MatchedCall> = Vec::new();
@@ -694,7 +706,14 @@ impl QuerySession {
             };
             for (idx, sym) in facts.symbols.iter().enumerate() {
                 let full = sym.qualified_name();
-                if full == q
+                if android.is_some() {
+                    let res = path.extension().is_some_and(|x| x == "xml")
+                        && path.components().any(|c| c.as_os_str() == "res");
+                    let full = full.replace('.', "_");
+                    if res && (full == flat || full.ends_with(&format!("_{flat}"))) {
+                        defs.push(MatchedDef::new(path, idx, sym));
+                    }
+                } else if full == q
                     || full.ends_with(&format!(".{q}"))
                     || (!q.contains('.') && sym.name == q)
                 {
@@ -711,14 +730,18 @@ impl QuerySession {
                 ));
             }
         }
-        if defs.is_empty() && android.is_some() {
-            defs = self.android_defs(q)?;
+        if android.is_some() {
+            defs.extend(self.android_defs(q)?);
+            // A nested class `R` of the code.
+            calls.clear();
         }
         if defs.is_empty() && calls.is_empty() {
             return Ok(None);
         }
         if android.is_some() {
-            calls = self.android_uses(q)?;
+            let of = q.split_once('.').map_or(q, |(kind, _)| kind);
+            let named = defs.first().map(|d| format!("{of}.{}", d.def.name));
+            calls = self.android_uses(named.as_deref().unwrap_or(q))?;
         } else if let Some(own) = spaced {
             // `tr.common["New API key"]`, `t("New API key", { ns: "common" })`.
             let uses = [format!("\"{own}\""), format!("'{own}'")];
@@ -818,9 +841,10 @@ impl QuerySession {
     /// The lines with `R.string.title` or `@string/title` for the resource `string.title`: not
     /// `R.string.title_long`, nor the SDK's `android.R.string.title`.
     fn android_uses(&mut self, resource: &str) -> Result<Vec<MatchedCall>, String> {
+        let (kind, name) = resource.split_once('.').unwrap_or((resource, ""));
         let uses = [
-            format!("R.{resource}"),
-            format!("@{}", resource.replacen('.', "/", 1)),
+            format!("R.{kind}.{}", name.replace('.', "_")),
+            format!("@{kind}/{name}"),
         ];
         let mut exts = all_extensions();
         exts.push("xml");

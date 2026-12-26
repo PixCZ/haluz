@@ -4,10 +4,10 @@ use std::sync::Arc;
 use tree_sitter::{Node, Tree};
 
 use crate::ir::{
-    ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LocalBinding, MOD_BLANKET, MOD_CFG,
-    MOD_NO_BODY, MOD_SELF, MOD_SELF_MUT, MOD_SELF_REF, ParamDef, PrimitiveType, ReceiverExpr,
-    RustImplied, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, TypeUse,
-    normalize_type_name, split_top_level,
+    ArgExpr, COLLECT_ELEMS, CallSite, Decl, FieldDef, FileFacts, Import, LocalBinding, MOD_BLANKET,
+    MOD_CFG, MOD_NO_BODY, MOD_SELF, MOD_SELF_MUT, MOD_SELF_REF, ParamDef, PrimitiveType,
+    ReceiverExpr, RustImplied, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
+    TypeUse, normalize_type_name, split_top_level,
 };
 use crate::lang::{
     COMPARATOR_METHODS, ELEMENT_LAMBDA_METHODS, bind_typed_params, call_at, callback_param_locals,
@@ -120,7 +120,8 @@ fn walk<'t>(
                 } else if matches!(t.kind(), "generic_type" | "tuple_type" | "array_type") {
                     let own = own.into_iter().map(|p| p.0).collect();
                     let of = node_text(t, src).to_string();
-                    (facts.generics.rust_aliases).push((node_text(n, src).to_string(), own, of));
+                    let name = node_text(n, src).to_string();
+                    (facts.generics.rust_aliases).push((name, own, of, node.start_byte()));
                 }
                 type_alias_import(facts, node_text(n, src), node_text(t, src));
             }
@@ -1608,7 +1609,14 @@ fn written_or_collected(ty: &str, value: Option<Node<'_>>, src: &[u8]) -> TypeSo
         .and_then(|f| parse_receiver(f.child_by_field_name("value")?, src))
         .map_or_else(
             || TypeSource::Explicit(TypeRef::from_raw(ty)),
-            TypeSource::Receiver,
+            // The call stays: the list has not the methods of a repository's own iterator.
+            |r| {
+                TypeSource::Receiver(ReceiverExpr::call(
+                    Some(Arc::new(r)),
+                    COLLECT_ELEMS.to_string(),
+                    0,
+                ))
+            },
         )
 }
 

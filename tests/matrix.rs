@@ -20407,7 +20407,7 @@ struct Screen: View {
             Has("Cell.run", "void a4", "exact: Cell (element)"),
             Not("Repo.run", "void a3", ""),
             Has("Repo.run", "void a5", "exact: Repo (element)"),
-            Has("Repo.run", "void a6", "exact: Repo (element)"),
+            Has("Repo.run", "void a6", "exact: Repo (param)"),
             Has("Repo.run", "void a7", "exact: Repo (element)"),
             Has("Repo.run", "void a8", "exact: Repo (field .next)"),
             Has("Repo.run", "void a9", "exact: Repo"),
@@ -20545,6 +20545,140 @@ struct Screen: View {
             ),
             Has("common.New API key", "ns: 'common'", "exact: literal match"),
             Out("common.New API key", "1 def(s), 3 call(s)"),
+        ],
+    },
+    // `type Batch = ..` inside `mod tests` says nothing about `struct Batch` of the file.
+    Case {
+        lang: "rust alias of another module is not a type of its name",
+        files: &[(
+            "src/lib.rs",
+            "pub struct Order;\nimpl Order { pub fn save(&self) {} }\npub struct Batch;\nimpl Batch { pub fn save(&self) {} }\npub fn f(b: Batch) { b.save(); }\nmod tests {\n    use super::Order;\n    type Batch = Vec<Order>;\n    fn g(b: Batch) { b[0].save(); }\n}\n",
+        )],
+        checks: &[
+            Has("Batch.save", "pub fn f(b: Batch)", "exact: Batch (param)"),
+            Not("Order.save", "pub fn f(b: Batch)", ""),
+        ],
+    },
+    // `lex().collect::<Vec<_>>().len()` is `Vec::len`, not `Tokens::len`.
+    Case {
+        lang: "rust collected list has not its iterator's methods",
+        files: &[(
+            "src/lib.rs",
+            "pub struct Tok;\npub struct Tokens { n: usize }\nimpl Iterator for Tokens { type Item = Tok; fn next(&mut self) -> Option<Tok> { None } }\nimpl Tokens { pub fn len(&self) -> usize { 0 } }\npub fn lex() -> Tokens { Tokens { n: 0 } }\npub fn f() { let v: Vec<_> = lex().collect(); v.len(); }\npub fn g() { let w = lex().collect::<Vec<_>>(); w.len(); }\n",
+        )],
+        checks: &[
+            Not("Tokens.len", "v.len();", "exact"),
+            Not("Tokens.len", "w.len();", "exact"),
+        ],
+    },
+    // `p[0]` of `Mat* p` is a `Mat`, whatever `Mat::operator[]` returns; `m[0]` is that result.
+    Case {
+        lang: "c++ pointer read by index is what it points to",
+        files: &[(
+            "a.cpp",
+            "struct Row { void save() {} };\nstruct Mat { Row operator[](int i); void save() {} };\nvoid g(Mat* p) { p[0].save(); }\nvoid h(Mat q[4]) { q[0].save(); }\nvoid k() { Mat* z = new Mat[3]; z[1].save(); }\nvoid d(Mat* p) { p[0][1].save(); }\nvoid v(Mat m) { m[0].save(); }\nstruct Own { Mat* f; void r() { f[0].save(); } };\n",
+        )],
+        checks: &[
+            Has("Mat.save", "void g(Mat* p)", "exact: Mat"),
+            Has("Mat.save", "void h(Mat q[4])", "exact: Mat"),
+            Has("Mat.save", "z[1].save()", "exact: Mat"),
+            Not("Row.save", "void g(Mat* p)", ""),
+            Not("Row.save", "f[0].save()", "exact"),
+            Has("Row.save", "void d(Mat* p)", "exact: Row"),
+            Has("Row.save", "void v(Mat m)", "exact: Row"),
+        ],
+    },
+    // main.c takes in both files, so `more` calls util.c's `parse`; other.c has none of it.
+    Case {
+        lang: "c static function in a unity build",
+        files: &[
+            ("util.c", "static int parse(int x) { return x; }\n"),
+            ("impl.c", "int more(void) { return parse(2); }\n"),
+            (
+                "main.c",
+                "#include \"util.c\"\n#include \"impl.c\"\nint main(void) { return parse(3); }\n",
+            ),
+            ("other.c", "int alone(void) { return parse(4); }\n"),
+        ],
+        checks: &[
+            Has("parse", "return parse(2)", "exact: direct call"),
+            Has("parse", "return parse(3)", "exact: direct call"),
+            Not("parse", "return parse(4)", ""),
+        ],
+    },
+    // The scan reads headers with the supertype on a line of its own, whatever ends it.
+    Case {
+        lang: "subtypes declared over several lines",
+        files: &[
+            ("Base.cs", "public interface IBase { void Go(); }\n"),
+            ("Mid.cs", "public abstract class Mid\n    : IBase\n{\n}\n"),
+            ("Low.cs", "public class Low\n    : Mid\n{\n}\n"),
+            (
+                "base.h",
+                "struct Base { virtual void go(); };\nstruct Middle : public Base {};\n",
+            ),
+            ("low.h", "class Lowest\n    : public Middle\n{\n};\n"),
+            ("K.kt", "interface KB\nopen class KM(val x: Int) : KB\n"),
+            ("KL.kt", "class KL(\n    val y: Int\n) : KM(y)\n"),
+            ("a.py", "class Top: pass\nclass Événement(Top): pass\n"),
+            ("b.py", "class Deep(Événement): pass\n"),
+            (
+                "A.java",
+                "interface A {}\nclass B implements A {}\nclass C extends B { A a; }\nclass D extends C {}\n",
+            ),
+        ],
+        checks: &[
+            Has("IBase", ": Mid", "hierarchy: implements via Mid"),
+            Has(
+                "Base",
+                ": public Middle",
+                "hierarchy: implements via Middle",
+            ),
+            Has("KB", ") : KM(y)", "hierarchy: implements via KM"),
+            Has("Top", "class Deep", "hierarchy: implements via Événement"),
+            Has("A", "class D extends C", "hierarchy: implements via C"),
+        ],
+    },
+    // A JSON key is no resource, and `R.string.load` may be a nested class; `Theme.App` is `Theme_App`.
+    Case {
+        lang: "android resource beside a config key and a nested class",
+        files: &[
+            (
+                "app/src/main/res/layout/main.xml",
+                "<LinearLayout><TextView android:id=\"@+id/title\" style=\"@style/Theme.App\"/></LinearLayout>\n",
+            ),
+            (
+                "app/src/main/res/values/styles.xml",
+                "<resources><style name=\"Theme.App\" parent=\"Theme\"/></resources>\n",
+            ),
+            (
+                "schema.json",
+                "{\"properties\": {\"id\": {\"title\": \"Identifier\"}, \"string\": {\"load\": \"x\"}}}\n",
+            ),
+            (
+                "A.java",
+                "class R { static class string { static void load() {} } }\nclass U {\n  void f() { R.string.load(); }\n  void g() { setTheme(R.style.Theme_App); }\n}\n",
+            ),
+        ],
+        checks: &[
+            Def("R.id.title", "android:id=\"@+id/title\""),
+            NoOut("R.id.title", "schema.json"),
+            Has(
+                "R.string.load",
+                "R.string.load();",
+                "exact: string (static)",
+            ),
+            Def("R.style.Theme_App", "<style name=\"Theme.App\""),
+            Has(
+                "@style/Theme.App",
+                "setTheme(R.style.Theme_App)",
+                "exact: literal match",
+            ),
+            Has(
+                "R.style.Theme_App",
+                "style=\"@style/Theme.App\"",
+                "exact: literal match",
+            ),
         ],
     },
     // C++: a repository's own `begin()` gives no iterator, its `create()` no smart pointer.

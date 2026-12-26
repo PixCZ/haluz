@@ -38,8 +38,8 @@ use self::rust::{FnRef, fn_ref, is_free_fn, mod_at, mod_imports};
 use self::solve::solve;
 use self::types::{CXX_ELEM_METHODS, ELEM_METHODS, JAVA_LANG, PASSTHROUGH, RUST_COLL_OWN};
 use crate::ir::{
-    ArgExpr, CallSite, FileFacts, LangId, ReceiverExpr, RustImplied, SymbolDef, SymbolKind,
-    TypeDef, TypeKind,
+    ArgExpr, COLLECT_ELEMS, CallSite, FileFacts, INDEX_POINTER, LangId, ReceiverExpr, RustImplied,
+    SymbolDef, SymbolKind, TypeDef, TypeKind,
 };
 use crate::lang::csharp::STATIC_USING;
 use crate::resolve::names::code_lang;
@@ -339,6 +339,11 @@ pub(super) fn callers<'a>(
         last_site: 0,
         trait_supers: flags.trait_supers,
         rust_star: HashMap::new(),
+        cxx_ptrs: HashMap::new(),
+        cxx_ptr_fields: (files.iter().flat_map(|(f, _)| &f.generics.cxx_ptrs))
+            .filter(|p| p.0.is_none())
+            .map(|p| p.1.as_str())
+            .collect(),
         deref_q: rust && matches!(name, "deref" | "deref_mut"),
         tparams: Vec::new(),
     };
@@ -1002,7 +1007,7 @@ pub(super) fn callers<'a>(
         empty: b.s.id(""),
         // Java, C#: and the library methods the session's table says keep the element type.
         // Rust's `lock().unwrap()`; no Dart library gives the receiver back so.
-        passthrough: (PASSTHROUGH.iter())
+        passthrough: (PASSTHROUGH.iter().chain(rust.then_some(&COLLECT_ELEMS)))
             .filter(|p| !flags.dart || !matches!(**p, "read" | "write" | "lock" | "unwrap"))
             .chain(
                 tables::ELEMENT_PRESERVING_METHODS
@@ -1026,12 +1031,17 @@ pub(super) fn callers<'a>(
         iter_methods: (["begin", "cbegin", "constBegin", "constFind"].iter())
             .map(|p| b.s.id(p))
             .collect(),
-        index_methods: (["operator[]", "value"].iter().filter(|_| cxx))
-            .map(|p| b.s.id(p))
-            .collect(),
+        index_methods: (["operator[]", INDEX_POINTER, "value"]
+            .iter()
+            .filter(|_| cxx))
+        .map(|p| b.s.id(p))
+        .collect(),
         create: b.s.id("create"),
         second: b.s.id("second"),
         arrow: b.s.id("operator->"),
+        index: b.s.id("operator[]"),
+        index_pointer: b.s.id(INDEX_POINTER),
+        collect_elems: b.s.id(COLLECT_ELEMS),
         coll_own: flags.trait_supers
             && (b.s.strs.get(m as usize)).is_some_and(|t| {
                 [RUST_COLL_OWN, ELEM_METHODS, PASSTHROUGH]

@@ -3,7 +3,7 @@
 
 use super::*;
 use std::collections::HashSet;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -181,6 +181,13 @@ pub(super) fn pick_callee(mut hits: Vec<CalleeHit>) -> (Vec<CalleeHit>, bool) {
         n if n > 0 && n <= MAX_CALLEE_CANDIDATES => (fitting, true),
         _ => (Vec::new(), false),
     }
+}
+
+/// C, C++: the last part of each `#include "dir/x.cpp"`.
+fn included_names(src: &str) -> impl Iterator<Item = &OsStr> {
+    (src.lines())
+        .filter_map(|l| l.trim_start().strip_prefix('#')?.split('"').nth(1))
+        .filter_map(|n| Path::new(n).file_name())
 }
 
 impl QuerySession {
@@ -528,18 +535,12 @@ impl QuerySession {
     }
 
     /// C, C++: whether a file cannot name the functions local to the files `homes`: it is none
-    /// of them, and neither file includes the other's source.
+    /// of them, neither file includes the other's source, and no file includes both.
     pub(super) fn cannot_see<'a>(
         &'a self,
         homes: &[&'a Path],
     ) -> impl Fn(&FileFacts) -> bool + use<'a> {
-        // The last part of each `#include "dir/x.cpp"`.
-        let included = |p: &Path| {
-            let lines = self.sources.get(p).map_or("", String::as_str).lines();
-            lines
-                .filter_map(|l| l.trim_start().strip_prefix('#')?.split('"').nth(1))
-                .filter_map(|n| Path::new(n).file_name())
-        };
+        let included = |p: &Path| included_names(self.sources.get(p).map_or("", String::as_str));
         let own: HashSet<&Path> = homes.iter().copied().collect();
         let names: HashSet<&OsStr> = homes.iter().filter_map(|p| p.file_name()).collect();
         let taken: HashSet<&OsStr> = own.iter().copied().flat_map(included).collect();
@@ -548,7 +549,46 @@ impl QuerySession {
                 && !own.contains(from.path.as_path())
                 && !(from.path.file_name()).is_some_and(|n| taken.contains(n))
                 && !included(&from.path).any(|n| names.contains(n))
+                && !(self.units.get_or_init(|| self.unity_units()).iter()).any(|u| {
+                    let has = |n: &OsStr| u.contains(n);
+                    from.path.file_name().is_some_and(has) && names.iter().any(|n| has(n))
+                })
         }
+    }
+
+    /// C, C++: for each file that includes source files (a unity build), its name and those of all
+    /// it takes in.
+    fn unity_units(&self) -> Vec<HashSet<OsString>> {
+        const SOURCES: &str = r#"(?m)^\s*#\s*include\s*"[^"\n]+\.(?:c|cc|cpp|cxx|c\+\+|inc|inl)""#;
+        let exts = [
+            "c", "cc", "cpp", "cxx", "c++", "h", "hh", "hpp", "hxx", "inc", "inl",
+        ];
+        let scan = find_candidate_files(&self.root, SOURCES, &exts, MAX_SCAN_FILES);
+        let takes: Vec<(OsString, Vec<OsString>)> = (scan.map_or(Vec::new(), |s| s.files).iter())
+            .filter_map(|p| {
+                let src = read_source_utf8_or_cp1250(p)?;
+                let names = included_names(&src).map(OsStr::to_os_string).collect();
+                Some((p.file_name()?.to_os_string(), names))
+            })
+            .collect();
+        let mut by_name: HashMap<&OsStr, Vec<&OsString>> = HashMap::new();
+        for (n, names) in &takes {
+            by_name.entry(n).or_default().extend(names);
+        }
+        (takes.iter())
+            .map(|(n, _)| {
+                let mut unit: HashSet<OsString> = HashSet::from([n.clone()]);
+                let mut todo = vec![n];
+                while let Some(x) = todo.pop() {
+                    for &y in by_name.get(x.as_os_str()).into_iter().flatten() {
+                        if unit.insert(y.clone()) {
+                            todo.push(y);
+                        }
+                    }
+                }
+                unit
+            })
+            .collect()
     }
 
     /// Keeps the hits nearest to the caller: its own file, else a file it imports `name` from,

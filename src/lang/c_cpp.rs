@@ -168,6 +168,19 @@ pub(super) fn walk(
             let body = node.child_by_field_name("body");
             let sig = compact_signature(src, node, body.map(|b| b.start_byte()));
             let sym_idx = facts.symbols.len();
+            for p in fn_decl
+                .child_by_field_name("parameters")
+                .map(named)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(d) = p.child_by_field_name("declarator")
+                    && let n @ 1.. = pointer_depth(d)
+                {
+                    let name = extract_declarator_ident(d, src);
+                    (facts.generics.cxx_ptrs).push((Some(sym_idx), name, n));
+                }
+            }
             let owner_clone = owner.clone();
             facts.symbols.push(SymbolDef {
                 decl: linkage(node, owner.as_deref(), &facts.path, src),
@@ -470,6 +483,9 @@ fn extract_field_or_proto(
         } else if !type_str.is_empty() {
             let name = extract_declarator_ident(decl, src);
             if !name.is_empty() {
+                if let n @ 1.. = pointer_depth(decl) {
+                    (facts.generics.cxx_ptrs).push((None, name.clone(), n));
+                }
                 fields.push(FieldDef::new(
                     name,
                     Some(TypeRef::from_raw(type_str)),
@@ -633,6 +649,16 @@ fn extract_declarator_ident(mut node: Node<'_>, src: &[u8]) -> String {
     }
 }
 
+/// How many `*` and `[]` the declarator `d` of a variable has.
+fn pointer_depth(d: Node<'_>) -> usize {
+    std::iter::successors(Some(d), |d| {
+        (d.child_by_field_name("declarator")).or_else(|| d.named_child(0))
+    })
+    .take_while(|d| !matches!(d.kind(), "identifier" | "field_identifier"))
+    .filter(|d| matches!(d.kind(), "pointer_declarator" | "array_declarator"))
+    .count()
+}
+
 fn extract_params(params: Node<'_>, src: &[u8]) -> Vec<ParamDef> {
     let mut out = Vec::new();
     let mut cursor = params.walk();
@@ -726,7 +752,13 @@ fn bind(
         "structured_binding_declarator" => (named(d).into_iter())
             .map(|n| (node_text(n, src).to_string(), TypeSource::Opaque))
             .collect(),
-        _ => vec![(extract_declarator_ident(d, src), source)],
+        _ => {
+            let name = extract_declarator_ident(d, src);
+            if let n @ 1.. = pointer_depth(decl) {
+                (facts.generics.cxx_ptrs).push((Some(sym_idx), name.clone(), n));
+            }
+            vec![(name, source)]
+        }
     };
     let locals = &mut facts.symbols[sym_idx].locals;
     locals.extend(

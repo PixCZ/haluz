@@ -766,6 +766,8 @@ struct QuerySession {
     named_types: HashMap<String, twins::NamedTypes>,
     /// C#: the directories with a project file, once asked for.
     cs_projects: OnceCell<HashSet<PathBuf>>,
+    /// C, C++: `unity_units`, once asked for.
+    units: OnceCell<Vec<HashSet<std::ffi::OsString>>>,
     /// Java: what the headers of the loaded types name.
     java_supers: java_types::JavaSupers,
     /// Loaded symbols by case-folded name: (file, index into its `symbols`), sorted, so a lookup
@@ -777,6 +779,8 @@ struct QuerySession {
     scan_cache: Option<ScanCacheGuard>,
     /// The receiver rules stopped at `MAX_RULE_ROUNDS` or `MAX_RULE_FILES`.
     rules_cut: bool,
+    /// `add_indirect_subtypes` stopped at a limit.
+    subtypes_cut: bool,
     /// Files naming the symbol were left unparsed (`MAX_SYMBOL_ONLY_PARSE`).
     rules_unjudged: bool,
 }

@@ -152,8 +152,8 @@ impl QuerySession {
         &mut self,
         usages: &mut Vec<MatchedCall>,
     ) -> Result<(), String> {
-        const DEPTH: usize = 4;
-        const NAMES: usize = 40;
+        const DEPTH: usize = 8;
+        const NAMES: usize = 200;
         let followed = |f: &FileFacts| !matches!(f.lang, LangId::Go | LangId::Rust);
         let mut level: Vec<String> = (usages.iter())
             .filter(|u| u.reason == "implements" && self.files.get(&u.path).is_some_and(followed))
@@ -162,20 +162,26 @@ impl QuerySession {
         let mut seen: HashSet<(PathBuf, usize)> =
             usages.iter().map(|u| (u.path.clone(), u.line)).collect();
         let mut names: HashSet<String> = HashSet::new();
-        for _ in 0..DEPTH {
+        for depth in 0.. {
             level.retain(|n| names.insert(n.clone()));
+            self.subtypes_cut |= level.len() > NAMES || depth == DEPTH && !level.is_empty();
             level.truncate(NAMES);
-            if level.is_empty() {
+            if level.is_empty() || depth == DEPTH {
                 break;
             }
-            let alt: Vec<String> = level.iter().map(|n| regex_escape(n)).collect();
+            // `\b` knows ASCII only here.
+            let word = |n: &String| match n.is_ascii() {
+                true => format!(r"\b{}\b", regex_escape(n)),
+                false => regex_escape(n),
+            };
+            let alt: Vec<String> = level.iter().map(word).collect();
             let alt = alt.join("|");
-            // The line naming a supertype has the declaration's keyword, or starts or goes on
-            // the list (`implements A,` over `B {`, Kotlin's `) : B(1) {`).
+            // The line naming a supertype has the declaration's keyword, starts with what ends a
+            // header (`: Mid`, `) : Mid(y)`), or is one of a list (`implements A,` over `B {`).
             let kw = "class|interface|struct|record|enum|trait|type|object|module|protocol|\
                       extension|actor|mixin|extends|implements|with|Inherits|Implements";
             let pat = format!(
-                r"(?m-u)^[^\n]*\b(?:{kw})\b[^\n]*\b(?:{alt})\b|^\s*(?:[):,][^\n]*)?\b(?:{alt})\b[^\n;=]*[,{{]\s*$"
+                r"(?m-u)^[^\n]*\b(?:{kw})\b[^\n]*(?:{alt})|^\s*[):,][^\n]*(?:{alt})|^\s*(?:{alt})(?:[^\n;=()]*|[^\n;=]*[,{{]\s*)$"
             );
             let scan =
                 find_candidate_files(&self.root, &pat, &all_extensions(), MAX_SYMBOL_ONLY_PARSE)?;
@@ -194,7 +200,11 @@ impl QuerySession {
                     let end = td.span.end_line.min(td.span.start_line + 8);
                     let line = find_token_line_in_span(src, td.span.start_line, end, &[via], ci)
                         .unwrap_or(td.span.start_line);
-                    if eq_name(&td.name, via, ci) || !seen.insert((f.path.clone(), line)) {
+                    if eq_name(&td.name, via, ci) {
+                        continue;
+                    }
+                    next.push(td.name.clone());
+                    if !seen.insert((f.path.clone(), line)) {
                         continue;
                     }
                     let several = self.twin_homes(via, Some(f)).is_some();
@@ -211,7 +221,6 @@ impl QuerySession {
                         sort_rank: 1,
                         arity: None,
                     });
-                    next.push(td.name.clone());
                 }
             }
             level = next;

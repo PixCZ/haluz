@@ -18,10 +18,10 @@ use super::types::{
     tuple_elem, wrapper_arg,
 };
 use crate::ir::{
-    ArgExpr, CallSite, FileFacts, LangId, MOD_BLANKET, MOD_CFG, MOD_DEFAULT, MOD_EXPLICIT,
-    MOD_NO_BODY, MOD_OVERRIDE, MOD_PRIVATE, MOD_PUBLIC, MOD_REF_RESULT, MOD_SELF, MOD_SELF_MUT,
-    MOD_SELF_REF, MOD_STATIC, MOD_VIRTUAL, ParamDef, RETURN_LOCAL, ReceiverExpr, SymbolDef,
-    SymbolKind, TypeDef, TypeKind, TypeSource, callback_param_type, normalize_type_name,
+    ArgExpr, CallSite, FileFacts, INDEX_POINTER, LangId, MOD_BLANKET, MOD_CFG, MOD_DEFAULT,
+    MOD_EXPLICIT, MOD_NO_BODY, MOD_OVERRIDE, MOD_PRIVATE, MOD_PUBLIC, MOD_REF_RESULT, MOD_SELF,
+    MOD_SELF_MUT, MOD_SELF_REF, MOD_STATIC, MOD_VIRTUAL, ParamDef, RETURN_LOCAL, ReceiverExpr,
+    SymbolDef, SymbolKind, TypeDef, TypeKind, TypeSource, callback_param_type, normalize_type_name,
 };
 use crate::lang::RUST_PRIMITIVES;
 use crate::resolve::args::{cs_keyword_type, cs_private};
@@ -489,6 +489,9 @@ pub(super) struct Builder<'a> {
     pub(super) trait_supers: bool,
     /// Rust: `Generics::rust_star` of the file being loaded.
     pub(super) rust_star: HashMap<usize, bool>,
+    /// C++: `Generics::cxx_ptrs`: of the file being loaded, and every file's fields.
+    pub(super) cxx_ptrs: HashMap<(usize, &'a str), usize>,
+    pub(super) cxx_ptr_fields: HashSet<&'a str>,
     /// Rust: the query is `deref` or `deref_mut`, so free functions' parameters are loaded.
     pub(super) deref_q: bool,
     /// Go: the type parameters of the function being loaded, which hide package types of their
@@ -1155,10 +1158,34 @@ impl<'a> Builder<'a> {
                 e
             }
             ReceiverExpr::Element(b) => {
+                let (mut of, mut depth) = (&**b, 1);
+                while let ReceiverExpr::Element(x) = of {
+                    (of, depth) = (x, depth + 1);
+                }
+                // `p[0]` of `Mat* p` is a `Mat`, whatever `Mat::operator[]` returns.
+                // shortcut: a field so indexed stays untyped if its type has an `operator[]`:
+                // fields are known by name only.
+                let (own, field) = match of {
+                    ReceiverExpr::Ident(n) => {
+                        let sym = s.checked_sub(self.sym_base).map(|i| i as usize);
+                        let own = sym.and_then(|i| self.cxx_ptrs.get(&(i, n.as_str())));
+                        (own.copied().unwrap_or(0), Some(n))
+                    }
+                    ReceiverExpr::Field(_, n) => (0, Some(n)),
+                    ReceiverExpr::FieldChain(v) => (0, v.last()),
+                    _ => (0, None),
+                };
+                if depth <= own {
+                    return self.recv(of, s, at);
+                }
+                let pointer =
+                    own == 0 && field.is_some_and(|n| self.cxx_ptr_fields.contains(n.as_str()));
                 let b = self.recv(b, s, at);
                 let e = self.elem(b, s, at);
                 if self.cxx {
-                    let m = self.s.id("operator[]");
+                    let m = self
+                        .s
+                        .id(if pointer { INDEX_POINTER } else { "operator[]" });
                     self.i.e_call.push((e, b, m));
                 }
                 if self.is_cs() {
@@ -1428,6 +1455,9 @@ impl<'a> Builder<'a> {
         let top = base + f.symbols.len() as Id;
         self.sym_base = base;
         self.rust_star = f.generics.rust_star.iter().copied().collect();
+        self.cxx_ptrs = (f.generics.cxx_ptrs.iter())
+            .filter_map(|(s, name, n)| Some((((*s)?, name.as_str()), *n)))
+            .collect();
         if self.trait_supers {
             for imp in &f.imports {
                 let name = self.s.id(&imp.original_name);
@@ -2185,6 +2215,10 @@ pub(super) struct Consts {
     pub(super) iter_methods: HashSet<Id>,
     /// C++: `a[i]`, and an iterator's `value()`.
     pub(super) index_methods: Vec<Id>,
+    /// `operator[]`, `INDEX_POINTER` and `COLLECT_ELEMS`.
+    pub(super) index: Id,
+    pub(super) index_pointer: Id,
+    pub(super) collect_elems: Id,
     /// C++: the names `create`, `second` and `operator->`.
     pub(super) create: Id,
     pub(super) second: Id,

@@ -962,7 +962,11 @@ pub(super) fn solve(
     let index_of: Relation<(Id, Id)> = Relation::from_iter(inp.index_ty.iter().copied());
     let elem_keys: Relation<Id> = Relation::from_iter(f.elem.iter().map(|&(t, _)| t));
     let pass_m: Relation<(Id, ())> = Relation::from_iter(k.passthrough.iter().map(|&m| (m, ())));
-    let ret_keys: Relation<(Id, Id)> = Relation::from_iter(method_ret.iter().map(|&(key, _)| key));
+    // Rust: what a repository type collects is not a list of that type.
+    let ret_keys: Relation<(Id, Id)> =
+        Relation::from_iter((method_ret.iter().map(|&(key, _)| key)).chain(
+            (inp.type_decl.iter().filter(|_| k.trait_supers)).map(|&h| (h, k.collect_elems)),
+        ));
     let assoc_ty: Relation<((Id, Id), Id)> =
         Relation::from_iter(inp.assoc_ty.iter().map(|&(x, _, n, t)| ((x, n), t)));
     // Dart: types of a declared type, whose members are its own; outside ones of two type
@@ -988,7 +992,10 @@ pub(super) fn solve(
                     let more: Vec<Id> = get(&supers, x).filter(|s| !up.contains(s)).collect();
                     up.extend(more);
                 }
-                let own = |mm| (up.iter()).all(|&s| set(&type_decl, s) && !set(&defines, (s, mm)));
+                let own = |mm| {
+                    let mm = if mm == k.index_pointer { k.index } else { mm };
+                    (up.iter()).all(|&s| set(&type_decl, s) && !set(&defines, (s, mm)))
+                };
                 let ms = k.index_methods.iter().copied().filter(|&mm| own(mm));
                 ms.map(|mm| ((t, mm), ())).collect::<Vec<_>>()
             }),

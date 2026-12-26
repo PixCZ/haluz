@@ -229,11 +229,13 @@ impl QuerySession {
             named_types: HashMap::new(),
             type_aliases: HashMap::new(),
             cs_projects: OnceCell::new(),
+            units: OnceCell::new(),
             java_supers: Default::default(),
             members: HashMap::new(),
             rule_scan: None,
             rule_types: HashMap::new(),
             rules_cut: false,
+            subtypes_cut: false,
             rules_unjudged: false,
         }
     }
@@ -255,6 +257,8 @@ impl QuerySession {
             self.rules_cut.then_some(
                 "receiver rules stopped at a limit; some calls through aliases may be missing",
             ),
+            (self.subtypes_cut)
+                .then_some("indirect subtypes stopped at a limit; ask for one listed last"),
         ]
         .into_iter()
         .flatten()

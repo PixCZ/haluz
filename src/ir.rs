@@ -1288,8 +1288,11 @@ pub struct Generics {
     /// argument of the type it names, and that type's name.
     pub rust_wraps: Vec<(String, String)>,
     /// Rust: the other aliases of a type with arguments (`type Conns = Vec<Conn>`,
-    /// `type Shared<T> = Arc<Mutex<T>>`): name, type parameters, the type as written.
-    pub rust_aliases: Vec<(String, Vec<String>, String)>,
+    /// `type Shared<T> = Arc<Mutex<T>>`): name, type parameters, the type as written, its byte.
+    pub rust_aliases: Vec<(String, Vec<String>, String, usize)>,
+    /// C++: names declared as pointers or arrays, whose types are written without `*` and `[]`:
+    /// the symbol index of a parameter or local, none for a field, and how many times.
+    pub cxx_ptrs: Vec<(Option<usize>, String, usize)>,
     /// Rust: the calls the source does not write (see [`RustImplied`]).
     pub rust_implied: Vec<RustImplied>,
     /// Rust: the byte of a `*x` whose operand is no reference; `true`: an owned value.
@@ -1321,6 +1324,12 @@ pub struct Generics {
     /// object.
     pub ruby_blocks: Vec<Span>,
 }
+
+/// Rust: the call `ReceiverExpr` has for `xs.collect()` into a `Vec<_>`: a list of what `xs` gives.
+pub const COLLECT_ELEMS: &str = "collect<_>";
+/// C++: the call of `f[i]` where some field `f` is a pointer or an array: `operator[]` may not be
+/// what it runs.
+pub const INDEX_POINTER: &str = "operator[]*";
 
 /// Rust: a call the source does not write: the entry of `FileFacts::method_refs` with this byte
 /// offset and callee; `via` the trait it goes through (`Iterator`, `Add`; empty: any method),

@@ -92,7 +92,7 @@ type Pinned = HashMap<usize, HashMap<String, Option<String>>>;
 type Aliases<'a> = HashMap<&'a str, Vec<(&'a str, usize, String, Option<(usize, usize)>)>>;
 
 /// See `Generics::rust_aliases`.
-type RustAlias = (String, Vec<String>, String);
+type RustAlias = (String, Vec<String>, String, usize);
 
 /// The loaded files' declarations and module layout, for pinning type names.
 pub(in crate::resolve) struct Homes<'a> {
@@ -1142,16 +1142,47 @@ impl<'a> Homes<'a> {
     }
 
     /// Rust: the alias of a type with arguments that `n` written in `fi` leads to, and its file;
-    /// none when two declarations of it (`cfg`) differ.
-    fn rust_alias(&self, fi: usize, n: &str) -> Option<(usize, &'a RustAlias)> {
+    /// none when two declarations of it (`cfg`) differ, or a type may be meant.
+    fn rust_alias(&self, fi: usize, n: &str, pos: usize) -> Option<(usize, &'a RustAlias)> {
         let mut at = vec![(fi, *self.rust_aliases.get(n)?)];
-        for _ in 0..8 {
-            let mut found = at.iter().flat_map(|&(fi, n)| {
-                let of = self.files.get(fi).map(|f| &f.0.generics.rust_aliases);
-                (of.into_iter().flatten().filter(move |a| a.0 == n)).map(move |a| (fi, a))
-            });
-            if let Some(one) = found.next() {
-                return found.all(|(_, a)| a == one.1).then_some(one);
+        let of = |fi: usize| self.files.get(fi).map(|f| f.0);
+        let one_of = |mut found: Vec<(usize, &'a RustAlias)>| {
+            let one = found.pop()?;
+            (found
+                .iter()
+                .all(|(_, a)| (&a.1, &a.2) == (&one.1.1, &one.1.2)))
+            .then_some(one)
+        };
+        let own = |fi: usize, n: &str| -> Vec<(usize, &'a RustAlias)> {
+            let all = of(fi).map(|f| &f.generics.rust_aliases);
+            (all.into_iter().flatten().filter(|a| a.0 == n))
+                .map(|a| (fi, a))
+                .collect()
+        };
+        // Its own module's; another module's of the file only where an import may bring it.
+        let f = of(fi)?;
+        let (here, other): (Vec<_>, Vec<_>) =
+            (own(fi, n).into_iter()).partition(|(_, a)| mod_at(f, a.3) == mod_at(f, pos));
+        if !here.is_empty() {
+            return one_of(here);
+        }
+        if f.types.iter().any(|t| t.name == n) {
+            return None;
+        }
+        if !other.is_empty()
+            && mod_imports(f, pos).any(|i| i.local_name == n || i.local_name == "*")
+        {
+            return one_of(other);
+        }
+        for step in 0..8 {
+            let found: Vec<_> = (at.iter().filter(|_| step > 0))
+                .flat_map(|&(fi, n)| own(fi, n))
+                .collect();
+            let typed = |&(fi, n): &(usize, &str)| {
+                of(fi).is_some_and(|f| f.types.iter().any(|t| t.name == n))
+            };
+            if !found.is_empty() {
+                return one_of(found).filter(|_| !at.iter().any(typed));
             }
             at = (at.iter())
                 .flat_map(|&(fi, n)| self.means_next(fi, n))
@@ -1163,7 +1194,7 @@ impl<'a> Homes<'a> {
     /// What `n` with the arguments that start `rest` stands for, and the length of those:
     /// `Shared<View>` of `type Shared<T> = Arc<Mutex<T>>` is `Arc<Mutex<View>>`.
     fn unaliased(&self, fi: usize, n: &str, rest: &str, pos: usize) -> Option<(String, usize)> {
-        let (home, (_, params, of)) = self.rust_alias(fi, n)?;
+        let (home, (_, params, of, at)) = self.rust_alias(fi, n, pos)?;
         // shortcut: an alias of an alias is followed 4 times, so one that leads to itself ends.
         let depth = self.alias_depth.get();
         if depth == 4 {
@@ -1183,7 +1214,7 @@ impl<'a> Homes<'a> {
             .map(|a| self.rewrite(fi, a, pos).unwrap_or_else(|| a.to_string()))
             .collect();
         self.alias_depth.set(depth + 1);
-        let of = self.rewrite(home, of, 0).unwrap_or_else(|| of.clone());
+        let of = self.rewrite(home, of, *at).unwrap_or_else(|| of.clone());
         self.alias_depth.set(depth);
         let by: Vec<(&str, &str)> = (params.iter().map(String::as_str))
             .zip(given.iter().map(String::as_str))
