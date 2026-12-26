@@ -1026,6 +1026,9 @@ pub(super) fn callers<'a>(
         iter_methods: (["begin", "cbegin", "constBegin", "constFind"].iter())
             .map(|p| b.s.id(p))
             .collect(),
+        index_methods: (["operator[]", "value"].iter().filter(|_| cxx))
+            .map(|p| b.s.id(p))
+            .collect(),
         create: b.s.id("create"),
         second: b.s.id("second"),
         arrow: b.s.id("operator->"),

@@ -774,6 +774,11 @@ pub(super) fn solve(
             .filter(|(_, (_, mm))| k.elem_methods.contains(mm))
             .map(|&(b, (e, _))| (b, e)),
     );
+    let need_index: Relation<(Id, (Id, Id))> = Relation::from_iter(
+        (need_call.iter())
+            .filter(|(_, (_, mm))| k.index_methods.contains(mm))
+            .copied(),
+    );
     let need_made: Relation<(Id, Id)> = Relation::from_iter(
         (need_call.iter())
             .filter(|(b, (_, mm))| *mm == k.create && typed.contains(b))
@@ -966,6 +971,27 @@ pub(super) fn solve(
         (f.head.iter())
             .filter(|&&(_, h)| set(&type_decl, h))
             .map(|&(t, _)| t),
+    );
+    // C++: `a[i]` of an array or pointer, whose declared type is written without `[]` and `*`, and
+    // `it.value()` of an iterator, which reads as its element, give the type itself, unless the
+    // type or an outside one above it may have that member.
+    // OwnElem((t, m)) <- Flag(cxx), IndexMethod(m), TypeDecl(head(t)), !Elem(t, _),
+    //     !Method(head(t), m, _, _), !(SubOf(head(t), s), (Method(s, m, _, _) or !TypeDecl(s))).
+    let own_elem: Relation<((Id, Id), ())> = Relation::from_iter(
+        (f.head.iter().filter(|_| k.cxx))
+            .filter(|&&(t, h)| set(&type_decl, h) && !set(&elem_keys, t))
+            .flat_map(|&(t, h)| {
+                let mut up = vec![h];
+                let mut i = 0;
+                while let Some(&x) = up.get(i) {
+                    i += 1;
+                    let more: Vec<Id> = get(&supers, x).filter(|s| !up.contains(s)).collect();
+                    up.extend(more);
+                }
+                let own = |mm| (up.iter()).all(|&s| set(&type_decl, s) && !set(&defines, (s, mm)));
+                let ms = k.index_methods.iter().copied().filter(|&mm| own(mm));
+                ms.map(|mm| ((t, mm), ())).collect::<Vec<_>>()
+            }),
     );
     let own_second: Relation<Id> = Relation::from_iter(
         (f.head.iter())
@@ -1217,6 +1243,7 @@ pub(super) fn solve(
     let elem_field_at = it.variable::<(Id, Id)>("element_getter_of_type");
     let elem_field_out = it.variable::<(Id, Id)>("element_getter_of_outside_type");
     let made_at = it.variable::<(Id, Id)>("create_at_type");
+    let index_at = it.variable::<((Id, Id), Id)>("index_at_type");
     let second_at = it.variable::<(Id, Id)>("second_of_type");
     let bare_ret = it.variable::<(Id, (Id, Id))>("returns_a_bare_type");
     let same_at = it.variable::<((Id, Id), Id)>("returns_its_template");
@@ -1429,6 +1456,8 @@ pub(super) fn solve(
             bare_ret.from_antijoin(&ret_of_r, &with_args, |&r, &p| (r, p));
             same_at.from_join(&bare_ret, &f.head, |_, &(e, t), &h| ((t, h), e));
             et.from_join(&same_at, &f.head_pair, |&(t, _), &e, _| (e, t));
+            index_at.from_join(&et, &need_index, |_, &t, &(e, mm)| ((t, mm), e));
+            et.from_join(&index_at, &own_elem, |&(t, _), &e, _| (e, t));
             made_at.from_join(&et, &need_made, |_, &t, &e| (t, e));
             et.from_antijoin(&made_at, &declared_t, |&t, &e| (e, t));
             et.from_join(&made_at, &f.wrapper, |&t, &e, _| (e, t));
@@ -3402,14 +3431,14 @@ pub(super) fn solve(
         if let Some(&(_, _, fl)) = inp.e_field.iter().find(|(x, _, _)| *x == e) {
             return How::FieldOf(fl);
         }
+        if inp.e_elem.iter().chain(&inp.e_key).any(|(x, _)| *x == e) {
+            return How::Element;
+        }
         if let Some(&(_, _, mm)) = inp.e_call.iter().find(|(x, _, _)| *x == e) {
             return How::Via(mm);
         }
         if let Some(&(_, mm)) = inp.e_call_free.iter().find(|(x, _)| *x == e) {
             return How::Via(mm);
-        }
-        if inp.e_elem.iter().chain(&inp.e_key).any(|(x, _)| *x == e) {
-            return How::Element;
         }
         if inp.e_ty.iter().any(|(x, _)| *x == e) {
             return How::Ty(e);

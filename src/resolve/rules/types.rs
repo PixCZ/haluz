@@ -205,6 +205,7 @@ pub(super) const CXX_ELEM_METHODS: &[&str] = &[
     "constLast",
     "takeFirst",
     "takeLast",
+    "takeAt",
     "take",
     "dequeue",
     "begin",

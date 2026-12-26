@@ -20393,6 +20393,66 @@ struct Screen: View {
             Out("Two.close", "0 call(s)"),
         ],
     },
+    // `v[0].run()` had no receiver the extractor kept; an array's declared type lost its `[]`.
+    Case {
+        lang: "cpp-indexed-receivers",
+        files: &[(
+            "a.cpp",
+            "#include <vector>\nstruct Repo { void run(); int key(); Repo* next; };\nstruct Two { void run(); };\nstruct Cell { void run(); };\nstruct Grid { Cell& operator[](int i); std::vector<Repo> rs; Repo arr[4]; };\nstruct Sub : Grid {};\nstruct Rows : Lib<Repo> {};\nstruct Auto { auto operator[](int i) { return Cell(); } };\nvoid a1(std::vector<Repo> v) { v[0].run(); }\nvoid a2(std::map<int, Repo*> m) { m[1]->run(); }\nvoid a3(Grid g) { g[1].run(); }\nvoid a4(Sub g) { g[1].run(); }\nvoid a5(Grid g) { g.arr[1].run(); }\nvoid a6(Repo* p) { p[0].run(); }\nvoid a7(std::vector<std::vector<Repo>> v) { v[0][1].run(); }\nvoid a8(std::vector<Repo> v) { v[0].next->run(); }\nvoid a9(std::vector<Repo> v) { auto& r = v[0]; r.run(); }\nvoid b1(Rows r) { r[0].run(); }\nvoid b2(Auto r) { r[0].run(); }\nvoid b3(Unknown r) { r[0].run(); }\nvoid b4(QList<Repo> v) { v.takeAt(0).run(); }\nvoid b5(QHash<int, Repo*> m) { auto it = m.begin(); it.value()->run(); it.value()->key(); }\nvoid b6(QHash<int, QVector<Repo>> m) { m[1][0].run(); }\n",
+        )],
+        checks: &[
+            Has("Repo.run", "void a1", "exact: Repo (element)"),
+            Has("Repo.run", "void a2", "exact: Repo (element)"),
+            Has("Cell.run", "void a3", "exact: Cell (element)"),
+            Has("Cell.run", "void a4", "exact: Cell (element)"),
+            Not("Repo.run", "void a3", ""),
+            Has("Repo.run", "void a5", "exact: Repo (element)"),
+            Has("Repo.run", "void a6", "exact: Repo (element)"),
+            Has("Repo.run", "void a7", "exact: Repo (element)"),
+            Has("Repo.run", "void a8", "exact: Repo (field .next)"),
+            Has("Repo.run", "void a9", "exact: Repo"),
+            Has("Repo.run", "void b4", "exact: Repo"),
+            Has("Repo.run", "void b5", "exact: Repo"),
+            Has("Repo.run", "void b6", "exact: Repo (element)"),
+            Out("Two.run", "- a.cpp:18, 19"),
+            Out("b5", "Repo.key():2"),
+        ],
+    },
+    // A `static` function, or one in an unnamed namespace, of another source file is not called.
+    Case {
+        lang: "cpp-functions-local-to-their-file",
+        files: &[
+            (
+                "a.cpp",
+                "static int toStr(int x) { return x; }\nnamespace { int hid(int x) { return x; } }\nint own() { return toStr(1) + hid(2); }\n",
+            ),
+            (
+                "b.cpp",
+                "#include \"inc.cpp\"\nint use() { return toStr(1) + hid(2) + part(3) + inl(4); }\n",
+            ),
+            (
+                "inc.cpp",
+                "#include \"h.h\"\nstatic int part(int x) { return x; }\n",
+            ),
+            ("h.h", "static inline int inl(int x) { return x; }\n"),
+            (
+                "c.c",
+                "static int cs(int x) { return x; }\nint c1(void) { return cs(1); }\n",
+            ),
+            ("d.c", "int d1(void) { return cs(1); }\n"),
+        ],
+        checks: &[
+            Has("toStr", "int own", "exact: direct call"),
+            Not("toStr", "int use", ""),
+            Not("hid", "int use", ""),
+            Has("hid", "int own", "exact: direct call"),
+            Has("part", "int use", "exact: direct call"),
+            Has("inl", "int use", "exact: direct call"),
+            NoOut("use", "a.cpp"),
+            Has("cs", "int c1", "exact: direct call"),
+            Not("cs", "int d1", ""),
+        ],
+    },
     // C++: a repository's own `begin()` gives no iterator, its `create()` no smart pointer.
     Case {
         lang: "cpp-callee-own-names",

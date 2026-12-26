@@ -1157,6 +1157,10 @@ impl<'a> Builder<'a> {
             ReceiverExpr::Element(b) => {
                 let b = self.recv(b, s, at);
                 let e = self.elem(b, s, at);
+                if self.cxx {
+                    let m = self.s.id("operator[]");
+                    self.i.e_call.push((e, b, m));
+                }
                 if self.is_cs() {
                     // An index, not a `foreach` element, whose call of `this` may not be found.
                     self.i.e_site.insert(e, 0);
@@ -2179,6 +2183,8 @@ pub(super) struct Consts {
     pub(super) elem_methods: HashSet<Id>,
     /// C++: `begin()`, `constFind()`: gives an iterator, typed as its element.
     pub(super) iter_methods: HashSet<Id>,
+    /// C++: `a[i]`, and an iterator's `value()`.
+    pub(super) index_methods: Vec<Id>,
     /// C++: the names `create`, `second` and `operator->`.
     pub(super) create: Id,
     pub(super) second: Id,

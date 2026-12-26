@@ -1,10 +1,12 @@
+use std::path::Path;
 use std::sync::Arc;
 
 use tree_sitter::Node;
 
 use crate::ir::{
-    ArgExpr, CallSite, FieldDef, FileFacts, Import, LocalBinding, ParamDef, ReceiverExpr, Span,
-    SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, normalize_type_name,
+    ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LocalBinding, MOD_PRIVATE, ParamDef,
+    ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
+    normalize_type_name,
 };
 use crate::lang::{
     compact_signature, constructor_call, field_chain, find_enclosing_scope, memo_receiver,
@@ -157,6 +159,7 @@ pub(super) fn walk(
                 .and_then(|t| t.named_child(0));
             let return_type = trailing
                 .or_else(|| node.child_by_field_name("type"))
+                .filter(|t| !is_auto(*t, src))
                 .map(|t| result_type(t, owner.as_deref(), src));
             let params = fn_decl
                 .child_by_field_name("parameters")
@@ -167,6 +170,7 @@ pub(super) fn walk(
             let sym_idx = facts.symbols.len();
             let owner_clone = owner.clone();
             facts.symbols.push(SymbolDef {
+                decl: linkage(node, owner.as_deref(), &facts.path, src),
                 name,
                 owner_type: owner,
                 kind,
@@ -450,8 +454,10 @@ fn extract_field_or_proto(
                 .child_by_field_name("parameters")
                 .map(|p| extract_params(p, src))
                 .unwrap_or_default();
-            let return_type = type_node.map(|t| result_type(t, owner.as_deref(), src));
+            let return_type = (type_node.filter(|t| !is_auto(*t, src)))
+                .map(|t| result_type(t, owner.as_deref(), src));
             facts.symbols.push(SymbolDef {
+                decl: linkage(member, owner.as_deref(), &facts.path, src),
                 kind: fn_kind(owner.as_deref(), &name),
                 name,
                 owner_type: owner,
@@ -501,6 +507,26 @@ fn result_type(ty: Node<'_>, owner: Option<&str>, src: &[u8]) -> TypeRef {
     match name.filter(|_| template_params(ty).any(own)) {
         Some(n) => TypeRef::from_raw(node_text(n, src)),
         None => TypeRef::from_raw(node_text(ty, src)),
+    }
+}
+
+/// `MOD_PRIVATE` for a function no other file can name: a `static` one, or one in an unnamed
+/// namespace, of a source file. A header's is in every file that includes it.
+fn linkage(node: Node<'_>, owner: Option<&str>, path: &Path, src: &[u8]) -> Decl {
+    let header = !(path.extension().and_then(|x| x.to_str()))
+        .is_some_and(|x| matches!(x, "c" | "cc" | "cpp" | "cxx" | "c++"));
+    let is_static = |n: Node<'_>| {
+        (named(n).into_iter())
+            .any(|c| c.kind() == "storage_class_specifier" && node_text(c, src) == "static")
+    };
+    let unnamed =
+        |n: Node<'_>| n.kind() == "namespace_definition" && n.child_by_field_name("name").is_none();
+    let local = owner.is_none()
+        && !header
+        && (is_static(node) || std::iter::successors(node.parent(), |n| n.parent()).any(unnamed));
+    Decl {
+        modifiers: if local { MOD_PRIVATE } else { 0 },
+        ..Default::default()
     }
 }
 
@@ -899,6 +925,7 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
             parse_receiver(node.child_by_field_name("argument")?, src)?,
             node_text(node.child_by_field_name("field")?, src),
         )),
+        "subscript_expression" => parse_receiver(node, src).map(TypeSource::Receiver),
         "identifier" => Some(TypeSource::Alias(node_text(node, src).to_string())),
         // `R"(..)"` converts to more than the `String` the resolver would hold it to.
         "raw_string_literal" => None,
@@ -922,7 +949,22 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
             .child_by_field_name("type")
             .filter(|t| is_class_type(*t))
             .map(|t| ReceiverExpr::Constructed(written_type(t, src))),
-        "field_expression" => field_chain(node, src, "argument", "field"),
+        "field_expression" => {
+            match parse_receiver(node.child_by_field_name("argument")?, src)? {
+                ReceiverExpr::This | ReceiverExpr::Ident(_) | ReceiverExpr::FieldChain(_) => {
+                    field_chain(node, src, "argument", "field")
+                }
+                // `v[0].next`, `get()->next`: a chain of names has no place for the call.
+                of => Some(ReceiverExpr::Field(
+                    Arc::new(of),
+                    node_text(node.child_by_field_name("field")?, src).to_string(),
+                )),
+            }
+        }
+        "subscript_expression" => {
+            let of = parse_receiver(node.child_by_field_name("argument")?, src)?;
+            Some(ReceiverExpr::Element(Arc::new(of)))
+        }
         "call_expression" => {
             let (receiver, method, arg_count) = called(node, src)?;
             // shortcut: `F::make()->m()` stays a receiver of unknown type; type it by dropping

@@ -4,7 +4,7 @@
 use super::session::GoPkg;
 use super::sql::{CHANGE_RANK, is_foreign_key, is_sql_change, sql_change};
 use super::*;
-use crate::ir::{FieldDef, MOD_SELECTOR, fold_case};
+use crate::ir::{FieldDef, MOD_PRIVATE, MOD_SELECTOR, fold_case};
 use crate::lang::compact_text;
 use crate::lang::web::{LAZY_IMPORT, defines_component, is_component};
 use crate::text::word_hits;
@@ -626,6 +626,17 @@ impl QuerySession {
             let listed = calls.len();
             calls.retain(|c| {
                 c.confidence == Confidence::Exact || g.writes(&c.path, &c.snippet, symbol)
+            });
+            filtered_out += listed - calls.len();
+        }
+        // C, C++: a function local to its file is not what another file's call means.
+        let local = |d: &MatchedDef| d.def.owner_type.is_none() && d.def.decl.has(MOD_PRIVATE);
+        if !defs.is_empty() && defs.iter().all(local) {
+            let homes: Vec<&Path> = defs.iter().map(|d| d.path.as_path()).collect();
+            let hidden = self.cannot_see(&homes);
+            let listed = calls.len();
+            calls.retain(|c| {
+                c.reason != "direct call" || !self.files.get(&c.path).is_some_and(&hidden)
             });
             filtered_out += listed - calls.len();
         }
