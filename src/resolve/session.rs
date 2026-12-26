@@ -1025,14 +1025,7 @@ impl QuerySession {
                 aliases,
                 unresolved,
                 arg_types,
-            } = rules::callers(
-                &facts,
-                owner.unwrap_or(""),
-                symbol,
-                flags,
-                &HashSet::new(),
-                Some(&o),
-            );
+            } = rules::callers(&facts, owner.unwrap_or(""), symbol, flags, Some(&o));
             // A run that only types receivers leaves the listed calls' arguments alone.
             if only.asks.is_none() {
                 self.rule_args = (arg_types.into_iter())

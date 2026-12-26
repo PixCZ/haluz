@@ -1,5 +1,5 @@
 //! Receiver-typing rules as Datalog, evaluated with `datafrog`: they decide every caller of the
-//! languages [`LangId::rules_mode`] names; `calls.rs` matches the calls of the others by hand.
+//! languages [`LangId::typed_by_rules`] names; `calls.rs` matches the calls of the others by hand.
 //! C# (`terms.rs`) and TypeScript/JavaScript (`ts.rs`) evaluate theirs expression by expression.
 //!
 //! The facts are the extractors' `FileFacts`, flattened into relations over ids: strings are
@@ -296,7 +296,6 @@ pub(super) fn callers<'a>(
     owner: &str,
     name: &str,
     flags: Flags,
-    skip: &HashSet<(PathBuf, usize)>,
     only: Option<&Only<'a>>,
 ) -> Callers {
     let cxx = flags.cxx && only.is_some();
@@ -395,7 +394,6 @@ pub(super) fn callers<'a>(
                 && (c.callee_name == name
                     || rust && aliased_call(f, c, name)
                     || c.receiver.is_none() && aliases.contains(c.callee_name.as_str()))
-                && !skip.contains(&(f.path.clone(), c.line))
         };
         // Go: a method value (`f := t.M`, `r.Get(p, h.List)`) is judged as a call of it; its
         // index follows the calls'.

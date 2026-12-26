@@ -201,7 +201,7 @@ impl QuerySession {
         let c = !cpp && !kinds.is_empty();
         let mut langs: Vec<LangId> = (self.files.values())
             .map(|f| names::code_lang(f.lang))
-            .filter(|&l| l.rules_mode() == RulesMode::Only && !(c && l == LangId::Cpp))
+            .filter(|&l| l.typed_by_rules() && !(c && l == LangId::Cpp))
             .collect();
         langs.sort_unstable_by_key(|l| *l as u8);
         langs.dedup();

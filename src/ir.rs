@@ -39,15 +39,6 @@ pub enum LangId {
     Properties,
 }
 
-/// See [`LangId::rules_mode`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RulesMode {
-    Off,
-    /// The rules decide every call of the name in the language's family, label and reason;
-    /// the hand-written matcher is not consulted.
-    Only,
-}
-
 impl LangId {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -159,26 +150,10 @@ impl LangId {
         }
     }
 
-    /// Whether the receiver rules (`resolve/rules.rs`) decide this language's call sites alone,
-    /// chosen by measurement against the hand-written matcher on SCIP-indexed repositories
-    /// (Rust, C++, Go, Java, C#, TypeScript) or, with no index to measure against, on
-    /// compiler-confirmed cases (Dart); the others stay off.
-    pub fn rules_mode(self) -> RulesMode {
-        match self {
-            LangId::Rust
-            | LangId::Cpp
-            | LangId::Go
-            | LangId::Dart
-            | LangId::Java
-            | LangId::CSharp
-            | LangId::TypeScript
-            | LangId::JavaScript => RulesMode::Only,
-            _ => RulesMode::Off,
-        }
-    }
-
-    /// Whether every question for a type (a callee's receiver, an argument) goes to the rules
-    /// too, not only the callers'.
+    /// Whether the receiver rules (`resolve/rules.rs`) decide this language's call sites and every
+    /// other question for a type (a callee's receiver, an argument) alone, without the hand-written
+    /// matcher. Chosen by measurement against it on SCIP-indexed repositories (Rust, C++, Go, Java,
+    /// C#, TypeScript) or, with no index to measure against, on compiler-confirmed cases (Dart).
     pub fn typed_by_rules(self) -> bool {
         matches!(
             self,

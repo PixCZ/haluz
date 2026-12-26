@@ -11,8 +11,8 @@
 
 ## Rust & Lints
 
-- Avoid `println!` / `eprintln!` in library code (`src/ir.rs`, `src/search.rs`, `src/lang/*`,
-  `src/resolve.rs`, `src/sandbox.rs`). Reserve stdout for MCP JSON-RPC frames or CLI query output.
+- Avoid `println!` / `eprintln!` in library code (all of `src/` but `src/main.rs` and `src/bin/`).
+  Reserve stdout for MCP JSON-RPC frames or CLI query output.
 - Avoid panics outside tests. `[lints.clippy]` in `Cargo.toml` denies `unwrap_used`, `expect_used`,
   `panic`, `todo`, `unimplemented`, `clone_on_copy`, `needless_return`, `redundant_field_names`,
   `undocumented_unsafe_blocks`, and `disallowed_methods`.

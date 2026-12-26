@@ -6,10 +6,10 @@ Guide for coding agents working in this repository (`haluz`).
 
 ## Project
 
-**haluz** is a stateless, zero-dependency, CodeGraph-style **Model Context Protocol (MCP)** server
-in pure Rust powered internally by **ripgrep** (`ignore`, `grep-searcher`, `grep-regex`) and
-**Tree-sitter** ASTs (and a custom VB.NET extractor) across 26 languages, plus key lookup in
-YAML, JSON, XML, TOML and `.properties` files.
+**haluz** is a stateless, CodeGraph-style **Model Context Protocol (MCP)** server in pure Rust: one
+binary with nothing to install beside it, powered internally by **ripgrep** (`ignore`,
+`grep-searcher`, `grep-regex`) and **Tree-sitter** ASTs (and custom VB.NET and SQL scanners) across
+26 languages, plus key lookup in YAML, JSON, XML, TOML and `.properties` files.
 
 What users see lives in `README.md`.
 
@@ -45,7 +45,7 @@ Core invariants:
 | `src/search.rs`        | Parallel ripgrep walk (`ignore`) + short-circuit matcher (`grep-searcher`)             |
 | `src/vfs.rs`           | Capped file reads, UNC / device path checks, Windows read-only broker                  |
 | `src/ir.rs`            | Normalized semantic IR (types, supertypes, fields, imports, symbols, calls)            |
-| `src/lang/`            | `LanguageLayer` per language (Tree-sitter + VB.NET); `config.rs` = config keys         |
+| `src/lang/`            | `LanguageLayer` table; Tree-sitter, `vb.rs`, `sql_scan.rs`; `config.rs` = config keys  |
 | `src/resolve.rs`       | Ephemeral `QuerySession`; entry points in `resolve/entry.rs`                           |
 | `src/resolve/`         | Symbols, hierarchy, callers (`calls.rs`), typing (`infer.rs`), output (`format.rs`)    |
 | `src/resolve/rules/`   | Receiver-typing rules: see "Which code types a call"                                   |
@@ -57,9 +57,10 @@ Core invariants:
 
 ### Which code types a call
 
-Paths are under `src/resolve/`. The switches are `rules_mode` and `typed_by_rules` in `src/ir.rs`;
-`rules/facts.rs` builds the input of `solve.rs` and `terms.rs`. `kotlin.rs`, `ruby.rs`, `vb.rs`
-and `java_types.rs` hold what only that language needs.
+Paths are under `src/resolve/`. The switch is `typed_by_rules` in `src/ir.rs`; `rules/facts.rs`
+builds the input of `solve.rs` and `terms.rs`. `kotlin.rs`, `ruby.rs`, `vb.rs`, `sql.rs` and
+`java_types.rs` hold what only that language needs; `rules/cxx.rs` and `rules/go.rs` also hold
+helpers other languages use.
 
 | Languages                 | Callers                                       | Other types (callees, arguments) |
 | ------------------------- | --------------------------------------------- | -------------------------------- |
