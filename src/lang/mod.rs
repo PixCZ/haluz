@@ -1916,6 +1916,29 @@ pub fn type_alias_import(facts: &mut FileFacts, name: &str, target: &str) {
     }
 }
 
+/// Records `type A = shop.Order` at `node` for the languages that follow aliases of other files;
+/// one of a tuple, a function or an array names no type.
+pub fn named_alias(
+    facts: &mut FileFacts,
+    node: Node<'_>,
+    name: &str,
+    target: &str,
+    scope: Option<Node<'_>>,
+) {
+    let target = target.split(['<', '[']).next().unwrap_or_default().trim();
+    let plain = |c: char| crate::text::is_ident(c) || c == '.';
+    if !target.is_empty() && target.chars().all(plain) && name != target {
+        let scope = scope.map(|s| (s.start_byte(), s.end_byte()));
+        let alias = (
+            name.to_string(),
+            target.to_string(),
+            node.start_byte(),
+            scope,
+        );
+        facts.generics.aliases.push(alias);
+    }
+}
+
 /// `new Storage(a)` / `&Storage{}` as a call to `Storage`, so a type query lists bare
 /// constructions (`return new Storage()`) the way Python's `Storage()` calls already list.
 pub fn constructor_call(

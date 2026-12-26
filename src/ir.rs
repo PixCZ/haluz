@@ -831,6 +831,8 @@ pub struct TypeDef {
     pub schema: Option<String>,
     /// Scala: the types of `self: Issues with Other =>`, whose members `this` has as well.
     pub self_types: Vec<String>,
+    /// Scala: the name `self: Issues =>` or `self =>` gives `this`.
+    pub self_name: Option<String>,
     /// Swift: an `extension` of a type declared elsewhere, in the repo or a library.
     pub is_extension: bool,
 }
@@ -1221,7 +1223,11 @@ pub struct Generics {
     /// `field_key` is `"Variant.field"`, `"Variant.0"`, or `"0"` (read by `resolve/rules/`).
     pub variant_fields: Vec<(String, String, String)>,
     /// C/C++: each `using A = T;` / `typedef T A;`, class members included, for the rules.
+    /// Kotlin, Scala, Swift: each alias of a named type.
     pub aliases: Vec<TypeAlias>,
+    /// Scala, Swift: each type parameter and its bound (empty without one), the bytes of the
+    /// declaration it belongs to as its scope.
+    pub type_params: Vec<TypeAlias>,
     /// C#: symbol index; a type parameter the method or a type around it declares, or a parameter
     /// typed by one with two or more constraints (CS0412: the names never collide); its chased
     /// constraints, written order (of a type's parameter, the first).

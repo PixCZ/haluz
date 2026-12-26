@@ -635,8 +635,17 @@ impl QuerySession {
         {
             "new".to_string()
         } else if owner_type.is_some() {
-            let Some(recv) = &call.receiver else {
-                return CallVerdict::Drop(false);
+            let recv = match &call.receiver {
+                Some(recv) => recv,
+                // Outside a class only an import or a `new R { .. }` around gives it an owner.
+                None if facts.lang == LangId::Scala
+                    && self
+                        .resolve_receiver_type(facts, call, &ReceiverExpr::This, 0)
+                        .is_some() =>
+                {
+                    &ReceiverExpr::This
+                }
+                None => return CallVerdict::Drop(false),
             };
             // `carts.Clear()` on a `List<Cart>` is the list's own member, not `Cart.Clear`.
             // Scala: `opt.isEmpty` on an `Option[Cart]` likewise.
@@ -832,10 +841,8 @@ impl QuerySession {
                     };
                 if !on && !maybe {
                     // `T` of `Box[T <: Hook]` stands for a type the call does not say.
-                    let param = matches!(facts.lang, LangId::Scala | LangId::Swift)
-                        && is_type_param(&resolved_base)
-                        && self.named_type_defs(&resolved_base).is_empty();
-                    return CallVerdict::Drop(param && self.reachable_from(facts.lang, defs));
+                    let unsaid = self.is_unsaid(facts, &resolved_base);
+                    return CallVerdict::Drop(unsaid && self.reachable_from(facts.lang, defs));
                 }
                 if on {
                     format!("extension on {resolved_base} ({how})")

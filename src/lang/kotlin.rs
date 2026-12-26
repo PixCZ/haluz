@@ -8,9 +8,9 @@ use crate::ir::{
     SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, TypeUse, normalize_type_name,
 };
 use crate::lang::{
-    compact_signature, find_enclosing_scope, memo_receiver, method_ref, named, named_child_count,
-    node_span, node_text, parse_literal, past_prefix, read_args, resolve_bounded_type_ref,
-    type_alias_import, unwrap_kind, unwrap_parens,
+    compact_signature, find_enclosing_scope, memo_receiver, method_ref, named, named_alias,
+    named_child_count, node_span, node_text, parse_literal, past_prefix, read_args,
+    resolve_bounded_type_ref, type_alias_import, unwrap_kind, unwrap_parens,
 };
 
 pub(super) fn extract(tree: &Tree, source: &[u8], facts: &mut FileFacts) {
@@ -107,6 +107,7 @@ fn walk(
             if let (Some(n), Some(t)) = (node.child_by_field_name("type"), target) {
                 let name = node_text(n, src);
                 type_alias_import(facts, name, node_text(t, src));
+                named_alias(facts, node, name, node_text(t, src), None);
                 // `typealias Client = shop.Client` would be a rival of the type it names.
                 if name != normalize_type_name(node_text(t, src)) {
                     facts.types.push(TypeDef {

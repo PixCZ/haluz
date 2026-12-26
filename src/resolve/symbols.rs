@@ -1092,6 +1092,14 @@ impl QuerySession {
             }
         }
         self.load_files_parallel(&owner_parse_list);
+        // The aliases of the owner, which another file may name it by.
+        let aliased = (owner_parse_list.iter().filter_map(|p| self.files.get(p)))
+            .any(|f| twins::follows_aliases(f.lang));
+        if aliased {
+            let pat = format!(r"\b(?:typealias|type)\s+\w+\s*=\s*[\w.]*{owner_pat}");
+            let files = filter_paths_matching(&scan.owner_only, &pat, MAX_SYMBOL_ONLY_PARSE)?;
+            self.load_files_parallel(&files);
+        }
         // Rust: a file may call `symbol` without writing it or the owner's name.
         // Only a trait impl's method is called so (`impl Add for Money`).
         let trait_method = || {

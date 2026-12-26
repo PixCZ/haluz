@@ -10,8 +10,8 @@ use crate::ir::{
 };
 use crate::lang::{
     bound_in, call_at, callback_param_locals, compact_signature, element_lambda_locals_in,
-    find_enclosing_scope, memo_receiver, named, named_child_count, node_span, node_text,
-    past_prefix, reassign, type_alias_import, unwrap_parens, written_type,
+    find_enclosing_scope, memo_receiver, named, named_alias, named_child_count, node_span,
+    node_text, past_prefix, reassign, type_alias_import, unwrap_parens, written_type,
 };
 use crate::text::is_ident;
 
@@ -953,12 +953,15 @@ pub(super) fn walk_swift(
 ) {
     match node.kind() {
         // Only top-level aliases are file-wide; `typealias Element = Order` in a type is scoped.
-        "typealias_declaration" if cur_type.is_none() => {
-            if let (Some(n), Some(t)) = (
-                node.child_by_field_name("name"),
-                node.child_by_field_name("value"),
-            ) {
-                type_alias_import(facts, node_text(n, src), node_text(t, src));
+        "typealias_declaration" => {
+            let of = (node.child_by_field_name("value")).or_else(|| named(node).pop());
+            if let (Some(n), Some(t)) = (node.child_by_field_name("name"), of) {
+                let (name, target) = (node_text(n, src), node_text(t, src));
+                if cur_type.is_none() {
+                    type_alias_import(facts, name, target);
+                }
+                let scope = cur_type.and(node.parent());
+                named_alias(facts, node, name, target, scope);
             }
         }
         "class_declaration" | "protocol_declaration" => {
@@ -1011,6 +1014,7 @@ pub(super) fn walk_swift(
                     .is_some_and(|k| k.kind() == "extension"),
                 ..Default::default()
             });
+            swift_type_params(node, src, facts);
             if let Some(b) = body {
                 walk_swift(b, src, Some(&tname), None, facts);
             }
@@ -1062,6 +1066,7 @@ pub(super) fn walk_swift(
                     *t = bound.clone();
                 }
             }
+            swift_type_params(node, src, facts);
             let sym_idx = facts.symbols.len();
             facts.symbols.push(SymbolDef {
                 name,
@@ -1162,6 +1167,18 @@ pub(super) fn walk_swift(
                 let source = ty.map(|t| TypeSource::Explicit(swift_type(t, src)));
                 let name = names.pop();
                 swift_bind(facts, cur_sym, name.as_slice(), source, at, scope, src);
+            }
+        }
+        // `Foo<Int>()`
+        "constructor_expression" => {
+            if let Some(ty) = node.child_by_field_name("constructed_type") {
+                let mut call = plain_call(ty, src, cur_type, cur_sym, node);
+                call.callee_name = normalize_type_name(node_text(ty, src));
+                call.receiver = cur_type.map(|_| ReceiverExpr::This);
+                let mut init = call.clone();
+                init.receiver = Some(ReceiverExpr::Cast(call.callee_name.clone()));
+                init.callee_name = "init".to_string();
+                facts.calls.extend([init, call]);
             }
         }
         "call_expression" => {
@@ -1303,6 +1320,7 @@ fn swift_receiver(node: Node<'_>, src: &[u8]) -> ReceiverExpr {
         }
         match swift_infer(node, src)? {
             TypeSource::Explicit(t) => Some(ReceiverExpr::Cast(t.raw)),
+            TypeSource::Receiver(r) => Some(r),
             TypeSource::Constructed(t) => Some(ReceiverExpr::Constructed(t)),
             TypeSource::FieldAccess { receiver, field } => {
                 Some(ReceiverExpr::Field(Arc::new(receiver), field))
@@ -1348,6 +1366,40 @@ fn swift_bounds(node: Node<'_>, src: &[u8]) -> Vec<(String, TypeRef)> {
         .collect()
 }
 
+/// Records the type parameters and associated types of the declaration `node`.
+fn swift_type_params(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
+    let mut lists: Vec<Node<'_>> = named(node);
+    let mut declared: Vec<Node<'_>> = (lists.iter())
+        .filter(|l| l.kind() == "protocol_body")
+        .flat_map(|l| named(*l))
+        .filter(|m| m.kind() == "associatedtype_declaration")
+        .collect();
+    lists.retain(|l| matches!(l.kind(), "type_parameters" | "type_constraints"));
+    let bounds: Vec<_> = lists.iter().flat_map(|l| swift_bounds(*l, src)).collect();
+    declared.extend(lists.iter().flat_map(|l| named(*l)));
+    declared.retain(|p| p.kind() != "type_constraint" && p.kind() != "where_keyword");
+    let mut names: Vec<(&str, usize)> = (declared.iter())
+        .filter_map(|p| Some((node_text(p.named_child(0)?, src), p.start_byte())))
+        .collect();
+    // `extension Box where Elem: Conn`: declared elsewhere, bounded here.
+    let known: Vec<&str> = names.iter().map(|(n, _)| *n).collect();
+    let more = (bounds.iter()).filter(|(n, _)| !known.contains(&n.as_str()));
+    names.extend(more.map(|(n, _)| (n.as_str(), node.start_byte())));
+    for (name, at) in names {
+        let own = declared
+            .iter()
+            .find(|p| p.kind() == "associatedtype_declaration" && p.start_byte() == at);
+        let bound = (bounds
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, t)| t.raw.clone()))
+        .or_else(|| Some(node_text(own?.named_child(1)?, src).to_string()));
+        let scope = Some((node.start_byte(), node.end_byte()));
+        let param = (name.to_string(), bound.unwrap_or_default(), at, scope);
+        facts.generics.type_params.push(param);
+    }
+}
+
 /// `case .paid(let x)`, `case R.paid(let x)`, whose name stands right in the pattern or the
 /// condition; a case without values is found as a member read (`.none`).
 fn swift_cases(
@@ -1364,11 +1416,54 @@ fn swift_cases(
             let of = name.prev_sibling().and_then(|dot| dot.prev_sibling());
             call.receiver = Some(match of.filter(|t| t.kind() == "user_type") {
                 Some(t) => ReceiverExpr::Ident(normalize_type_name(node_text(t, src))),
-                None => ReceiverExpr::Implicit,
+                None => (swift_matched(name, src))
+                    .filter(|of| swift_declared(of, src, cur_type, cur_sym, facts))
+                    .map_or(ReceiverExpr::Implicit, |of| swift_receiver(of, src)),
             });
             facts.calls.push(call);
         }
     }
+}
+
+/// What the case `name` of a pattern is compared with: `e` in `switch e { case .x(let y): .. }`
+/// and `if case .x(let y) = e`; none for a case inside another one's values.
+fn swift_matched<'t>(name: Node<'t>, src: &[u8]) -> Option<Node<'t>> {
+    let around = name.parent()?;
+    if around.kind() == "pattern" {
+        let pattern = around.parent().filter(|p| p.kind() == "switch_pattern")?;
+        return pattern.parent()?.parent()?.child_by_field_name("expr");
+    }
+    let mut next = name.next_sibling()?;
+    while node_text(next, src) != "=" {
+        next = next.next_sibling()?;
+    }
+    next.next_named_sibling()
+}
+
+/// Whether the file writes the type of the value `of`: `self`, a parameter or local, a property.
+fn swift_declared(
+    of: &Node<'_>,
+    src: &[u8],
+    cur_type: Option<&str>,
+    cur_sym: Option<usize>,
+    facts: &FileFacts,
+) -> bool {
+    if of.kind() == "self_expression" {
+        return cur_type.is_some();
+    }
+    let name = node_text(*of, src);
+    let sym = cur_sym.and_then(|i| facts.symbols.get(i));
+    let locals = sym.map_or(&[][..], |s| &s.locals);
+    if let Some(l) = locals.iter().rev().find(|l| l.name == name) {
+        return matches!(l.source, TypeSource::Explicit(_));
+    }
+    (sym.iter().flat_map(|s| &s.params)).any(|p| p.name == name && p.type_ref.is_some())
+        || (facts
+            .types
+            .iter()
+            .filter(|t| Some(t.name.as_str()) == cur_type))
+        .flat_map(|t| &t.fields)
+        .any(|f| f.name == name && f.type_ref.is_some())
 }
 
 /// The names pattern `node` binds: `let x`, `(a, b)` and `let .f(x)` where `binds` or a `let`
@@ -1490,12 +1585,22 @@ fn swift_infer(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
         let ty = node.child_by_field_name("name")?;
         return Some(TypeSource::Explicit(swift_type(ty, src)));
     }
+    // `Foo<Int>()`
+    if node.kind() == "constructor_expression" {
+        let ty = node.child_by_field_name("constructed_type")?;
+        return Some(TypeSource::Constructed(node_text(ty, src).to_string()));
+    }
     // `items[0]` parses as a call.
     if node.kind() == "call_expression"
         && let Some(args) = node.named_child(1)
         && node_text(args, src).starts_with('[')
     {
-        return None;
+        // `items[1...]` is a part of the collection.
+        if node_text(args, src).contains("..") {
+            return None;
+        }
+        let of = swift_receiver(node.named_child(0)?, src);
+        return Some(TypeSource::Receiver(ReceiverExpr::Element(Arc::new(of))));
     }
     // `Storage.create(5)`: the return type of a call on a receiver.
     if node.kind() == "call_expression"

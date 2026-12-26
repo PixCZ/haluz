@@ -98,7 +98,8 @@ impl QuerySession {
             }
         }
         let (cutoffs, blind_hits) = (self.depth_cutoffs, self.blind_hits);
-        let found = self.resolve_receiver_type_uncached(facts, call, recv, depth);
+        let found = (self.resolve_receiver_type_uncached(facts, call, recv, depth))
+            .map(|(ty, how)| (self.unaliased(facts, call, recv, ty), how));
         let from = if self.depth_cutoffs == cutoffs {
             0
         } else {
@@ -124,13 +125,16 @@ impl QuerySession {
                 self.resolve_receiver_type_uncached(facts, call, inner, depth)
             }
             ReceiverExpr::This => {
-                let inner = call.enclosing_type.as_ref()?;
+                if let Some(ty) = self.scala_anonymous(facts, call) {
+                    return Some((ty, "this/self".to_string()));
+                }
                 if let Some(ty) = self.self_typed(facts, call) {
                     return Some((ty, "self type".to_string()));
                 }
                 if let Some(object) = self.scala_opened(facts, call) {
                     return Some((object, "import".to_string()));
                 }
+                let inner = call.enclosing_type.as_ref()?;
                 let owner = outer_declaring(facts, inner, &call.callee_name)
                     .unwrap_or_else(|| inner.clone());
                 let owner = self.pin(facts, &owner.clone(), owner, Some(call.byte_offset));
@@ -193,6 +197,9 @@ impl QuerySession {
                 {
                     return Some((ret, "indexer".to_string()));
                 }
+                if facts.lang == LangId::Swift {
+                    return None;
+                }
                 self.resolve_receiver_type(facts, call, inner, depth + 1)
             }
             ReceiverExpr::Either(on, around) if facts.lang == LangId::Kotlin => {
@@ -204,6 +211,9 @@ impl QuerySession {
             | ReceiverExpr::Lookup { .. }
             | ReceiverExpr::Unknown => None,
             ReceiverExpr::Ident(name) => {
+                if let Some(found) = self.scala_named_self(facts, call, name) {
+                    return Some(found);
+                }
                 let (ty, how) = self.resolve_ident_type(call.scope(facts), name, depth)?;
                 if how == "this/self"
                     && let Some(ty) = self.self_typed(facts, call)
@@ -285,12 +295,65 @@ impl QuerySession {
             } => {
                 let at = call.scope(facts);
                 let mut ret = self.resolve_call_return_type(at, receiver.as_deref(), method, *arg_count, depth + 1);
-                if ret.is_none() && facts.lang == LangId::Scala && receiver.is_none() && starts_uppercase(method) {
-                    ret = self.scala_applied(facts, method);
+                if ret.is_none() && facts.lang == LangId::Scala {
+                    if starts_uppercase(method) {
+                        ret = self.scala_applied(facts, method);
+                        // `x.Plain(1)`: another `Plain` may be the one of `x`.
+                        self.blind_hits += usize::from(ret.is_some() && receiver.is_some());
+                    } else if receiver.is_none() && *arg_count == 1 {
+                        // `xs(0)`
+                        let of = ReceiverExpr::Element(Arc::new(ReceiverExpr::Ident(method.clone())));
+                        return self.resolve_receiver_type(facts, call, &of, depth + 1);
+                    }
                 }
                 Some((ret?, format!("inferred via {method}()")))
             }
         }
+    }
+
+    /// Scala: the `R` of the `new R { .. }` around `call` whose member a call on `this` names.
+    fn scala_anonymous(&mut self, facts: &FileFacts, call: &CallSite) -> Option<String> {
+        let holds = |s: &Span| (s.start_byte..s.end_byte).contains(&call.byte_offset);
+        let types = facts.types.iter().map(|t| &t.span);
+        let around = types.filter(|s| holds(s)).map(|s| s.start_byte).max();
+        let mut found: Vec<&(Span, String)> = (facts.anonymous.iter())
+            .filter(|(s, _)| holds(s) && around.is_none_or(|t| t < s.start_byte))
+            .collect();
+        found.sort_by_key(|(s, _)| std::cmp::Reverse(s.start_byte));
+        for (span, of) in found {
+            // One it declares itself is listed as the outer type's.
+            let own = |s: &SymbolDef| {
+                s.name == call.callee_name
+                    && span.start_byte <= s.span.start_byte
+                    && s.span.end_byte <= span.end_byte
+            };
+            if facts.symbols.iter().any(own) {
+                return None;
+            }
+            if self.has_member(facts, of, &call.callee_name) {
+                return Some(self.pinned_name(facts, of));
+            }
+        }
+        None
+    }
+
+    /// Scala: the type of `outer` in a class that starts with `outer: Issues =>` or `outer =>`.
+    fn scala_named_self(
+        &mut self,
+        facts: &FileFacts,
+        call: &CallSite,
+        name: &str,
+    ) -> Option<(String, String)> {
+        let at = call.byte_offset;
+        let of = (facts.types.iter())
+            .filter(|t| t.self_name.as_deref() == Some(name))
+            .filter(|t| (t.span.start_byte..t.span.end_byte).contains(&at))
+            .max_by_key(|t| t.span.start_byte)?;
+        let site = CallSite::new(&call.callee_name, None, None, 0, of.span.start_byte);
+        Some(match self.self_typed(facts, &site) {
+            Some(ty) => (ty, "self type".to_string()),
+            None => (self.pinned_name(facts, &of.name), "this/self".to_string()),
+        })
     }
 
     /// Scala: the type of `self: Issues with Other =>` that has the member a call on `this` names,
@@ -324,10 +387,18 @@ impl QuerySession {
         None
     }
 
-    /// Scala: `Registry()` is a `Registry` where every `apply` the repo writes for it returns one.
-    // shortcut: a case class writes no `apply`, and `Plain(1).m()` stays unknown.
+    /// Scala: `Registry()` is a `Registry` where every `apply` the repo writes for it returns one,
+    /// or where there is none (a case class).
     fn scala_applied(&mut self, facts: &FileFacts, name: &str) -> Option<String> {
-        self.in_repo(facts, name);
+        if self.in_repo(facts, name) && !self.has_member(facts, name, "apply") {
+            // `object LibF extends LibFactory[Other]`: a library's `apply` may make another type.
+            let defs = self.named_type_defs(name);
+            let supers = defs.iter().flat_map(|(_, t)| t.supertypes.clone());
+            let supers: HashSet<String> = supers.collect();
+            let library = supers.iter().any(|s| !self.in_repo(facts, s));
+            self.blind_hits += usize::from(library);
+            return Some(self.pinned_name(facts, name));
+        }
         let made: Vec<_> = (self.named_members("apply"))
             .filter(|(_, s)| s.owner_type.as_deref() == Some(name))
             .map(|(_, s)| s.return_type.as_ref().is_some_and(|t| t.base == name))
@@ -365,6 +436,17 @@ impl QuerySession {
             return Some(raw);
         }
         let before;
+        // `xs(0)` of an `xs: List[List[P]]`
+        if let ReceiverExpr::CallChain {
+            receiver: None,
+            method,
+            arg_count: 1,
+        } = recv
+            && let Some(raw) = self.receiver_declared_type(at, &ReceiverExpr::Ident(method.clone()))
+        {
+            let (_, arg) = raw.trim().strip_suffix(']')?.split_once('[')?;
+            return (split_top_level(arg, ',').len() == 1).then(|| arg.to_string());
+        }
         let called = matches!(recv, ReceiverExpr::CallChain { arg_count: 1.., .. });
         let (of, member) = match recv {
             ReceiverExpr::Ident(n) => (&ReceiverExpr::This, n),
@@ -1729,7 +1811,7 @@ pub(super) fn callback_param_via_aliases(
 
 /// Scala: the objects whose member `name` the imports of `src` bring in, each with the import's
 /// place and whether it names the member: `Dir` of `import a.Dir._`, `import a.Dir.{name, x}`.
-fn scala_import_objects<'s>(src: &'s str, name: &str) -> Vec<(usize, bool, &'s str)> {
+pub(super) fn scala_import_objects<'s>(src: &'s str, name: &str) -> Vec<(usize, bool, &'s str)> {
     let found = src.match_indices("import ").filter_map(|(at, kw)| {
         let line_start = src[..at].rfind('\n').map_or(0, |i| i + 1);
         if !src[line_start..at]
@@ -2251,6 +2333,15 @@ pub(super) fn element_raw(raw: &str) -> Option<String> {
         return Some(v.to_string());
     }
     let raw = raw.trim();
+    // Swift `[T]`, `[K: V]`
+    let swift = raw.trim_end_matches(['?', '!']).strip_prefix('[');
+    if let Some(inner) = swift.and_then(|r| r.strip_suffix(']'))
+        && let [.., of] = split_top_level(inner, ':')[..]
+        && !of.is_empty()
+        && !of.contains([',', ';'])
+    {
+        return Some(of.trim().to_string());
+    }
     // `T[]`, C# `T[,]`: one access with all the indices yields the element.
     if let Some((elem, rank)) = raw.strip_suffix(']').and_then(|r| r.rsplit_once('['))
         && rank.chars().all(|c| c == ',')

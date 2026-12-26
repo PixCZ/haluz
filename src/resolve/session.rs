@@ -227,6 +227,7 @@ impl QuerySession {
             related: None,
             dart_uris: HashMap::new(),
             named_types: HashMap::new(),
+            type_aliases: HashMap::new(),
             cs_projects: OnceCell::new(),
             java_supers: Default::default(),
             members: HashMap::new(),
@@ -395,6 +396,7 @@ impl QuerySession {
             self.files.clear();
             self.sources.clear();
             self.named_types.clear();
+            self.type_aliases.clear();
             self.members.clear();
             self.rule_types.clear();
             self.receiver_memo.clear();

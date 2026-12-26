@@ -6,7 +6,7 @@
 
 use super::names::code_lang;
 use super::*;
-use crate::ir::fold_case;
+use crate::ir::{TypeAlias, fold_case};
 
 /// Pin of a twin nothing decides: it may be any of them.
 pub(super) const UNDECIDED: &str = "?";
@@ -51,6 +51,14 @@ pub(super) fn pin_of(ty: &str) -> Option<&str> {
 /// walk out of the types around it); the other languages keep their reading without one.
 pub(super) fn written_at(facts: &FileFacts, at: usize) -> Option<usize> {
     matches!(facts.lang, LangId::CSharp | LangId::Kotlin).then_some(at)
+}
+
+/// Where a name is declared as an alias: file, index in `generics.aliases`. None for one that
+/// only names a type parameter.
+pub(super) type AliasUses = Vec<(PathBuf, usize)>;
+
+pub(super) fn follows_aliases(lang: LangId) -> bool {
+    matches!(lang, LangId::Kotlin | LangId::Scala | LangId::Swift)
 }
 
 /// `ty` as an answer writes it: [`GLOBAL`] is no name of the source.
@@ -390,6 +398,18 @@ impl QuerySession {
         let Some(f) = self.files.get(path) else {
             return;
         };
+        if follows_aliases(f.lang) {
+            for (i, a) in f.generics.aliases.iter().enumerate() {
+                let e = self.type_aliases.entry(a.0.clone()).or_default();
+                let hit = (path.to_path_buf(), i);
+                if !e.contains(&hit) {
+                    e.push(hit);
+                }
+            }
+            for p in &f.generics.type_params {
+                self.type_aliases.entry(p.0.clone()).or_default();
+            }
+        }
         let fam = family(f.lang);
         // A name read before may mean one of the new file's types.
         self.java_supers.forget();
@@ -429,6 +449,98 @@ impl QuerySession {
             homes.dedup();
             e.homes = homes;
         }
+    }
+
+    /// What the alias or bounded type parameter `ty`, the type of `recv`, stands for.
+    fn alias_target(
+        &self,
+        facts: &FileFacts,
+        call: &CallSite,
+        recv: &ReceiverExpr,
+        ty: &str,
+    ) -> Option<String> {
+        let uses = self.type_aliases.get(ty)?;
+        let at = call.byte_offset;
+        let covers = |a: &&TypeAlias| a.0 == ty && a.3.is_none_or(|(s, e)| s <= at && at < e);
+        let g = &facts.generics;
+        let innermost = |list: &'_ [TypeAlias]| {
+            (list.iter().filter(covers))
+                .max_by_key(|a| a.3.map(|s| s.0))
+                .map(|a| a.1.clone())
+        };
+        let declared = self.receiver_declared_type(call.scope(facts), recv);
+        // The `T` another type's method returns is not the `T` in scope here.
+        let param = innermost(&g.type_params)
+            .filter(|_| (declared.as_deref()).is_some_and(|raw| normalize_type_name(raw) == ty));
+        if let Some(target) = param.or_else(|| innermost(&g.aliases)) {
+            let base = normalize_type_name(&target);
+            let resolved = resolve_import_alias(facts, &base);
+            return (!base.is_empty()).then(|| self.pin(facts, &target, resolved, Some(at)));
+        }
+        if (self.named_type_defs(ty).iter()).any(|(_, t)| t.kind != TypeKind::TypeAlias) {
+            return None;
+        }
+        let src = (self.sources.get(&facts.path)).filter(|_| facts.lang == LangId::Scala);
+        let src = src.map_or("", |s| s);
+        let seen = |f: &FileFacts, a: &TypeAlias| {
+            let Some((start, end)) = a.3 else {
+                return true;
+            };
+            // One of a type is in sight in what extends the type and where it is imported.
+            let owner = (f.types.iter())
+                .filter(|t| t.span.start_byte <= start && end <= t.span.end_byte)
+                .max_by_key(|t| t.span.start_byte);
+            let written = declared.as_deref().and_then(|raw| raw.strip_suffix(ty));
+            let of = written.and_then(|q| q.strip_suffix('.')?.rsplit('.').next());
+            owner.is_some_and(|o| {
+                if let Some(of) = of {
+                    return of == o.name;
+                }
+                (scala_import_objects(src, ty).iter()).any(|(.., object)| *object == o.name)
+                    || (call.enclosing_type.as_deref())
+                        .is_some_and(|t| t == o.name || self.is_subtype_of(t, &o.name))
+            })
+        };
+        let mut found: Vec<String> = (uses.iter())
+            .filter_map(|(p, i)| {
+                let f = self
+                    .files
+                    .get(p)
+                    .filter(|f| family(f.lang) == family(facts.lang))?;
+                let a = f.generics.aliases.get(*i).filter(|a| seen(f, a))?;
+                let resolved = resolve_import_alias(f, &normalize_type_name(&a.1));
+                Some(self.pin(f, &a.1, resolved, Some(a.2)))
+            })
+            .collect();
+        found.sort();
+        found.dedup();
+        found.pop().filter(|_| found.is_empty())
+    }
+
+    /// Kotlin, Scala, Swift: `ty`, the type of `recv`, with the aliases of the repository and the
+    /// bounded type parameters followed.
+    pub(super) fn unaliased(
+        &self,
+        facts: &FileFacts,
+        call: &CallSite,
+        recv: &ReceiverExpr,
+        mut ty: String,
+    ) -> String {
+        for _ in 0..4 {
+            match self.alias_target(facts, call, recv, &ty) {
+                Some(next) if follows_aliases(facts.lang) && next != ty => ty = next,
+                _ => break,
+            }
+        }
+        ty
+    }
+
+    /// Whether `ty` is a type parameter or an alias that the call does not tell the type of.
+    pub(super) fn is_unsaid(&self, facts: &FileFacts, ty: &str) -> bool {
+        let uses = self.type_aliases.get(ty);
+        follows_aliases(facts.lang)
+            && (is_type_param(ty) || uses.is_some())
+            && (self.named_type_defs(ty).iter()).all(|(_, t)| t.kind == TypeKind::TypeAlias)
     }
 
     /// The loaded files' symbols named `name` (case-folded match; callers keep their own exact or

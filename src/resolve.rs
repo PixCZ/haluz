@@ -760,6 +760,8 @@ struct QuerySession {
     /// Dart: the file a directive's URI names, by (directory, URI): a barrel's exports are
     /// followed for every file importing it.
     dart_uris: HashMap<(PathBuf, String), Option<PathBuf>>,
+    /// Kotlin, Scala, Swift: the loaded files' aliases and type parameters by name.
+    type_aliases: HashMap<String, twins::AliasUses>,
     /// Loaded types by case-folded name, with the homes of names several share.
     named_types: HashMap<String, twins::NamedTypes>,
     /// C#: the directories with a project file, once asked for.

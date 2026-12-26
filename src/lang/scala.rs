@@ -9,8 +9,8 @@ use crate::ir::{
 };
 use crate::lang::{
     compact_signature, compact_text, constructor_call, field_chain, find_enclosing_scope,
-    memo_receiver, method_ref, named, named_child_count, named_params, node_span, node_text,
-    parse_literal, unwrap_parens, written_type,
+    memo_receiver, method_ref, named, named_alias, named_child_count, named_params, node_span,
+    node_text, parse_literal, unwrap_parens, written_type,
 };
 
 pub(super) fn extract(tree: &Tree, source: &[u8], facts: &mut FileFacts) {
@@ -278,9 +278,16 @@ fn walk(
         | "self_type"
         | "stable_type_identifier"
         | "singleton_type"
-        | "type_definition"
         | "type_parameters"
         | "modifiers" => return,
+        "type_definition" => {
+            let of = |field: &str| node.child_by_field_name(field);
+            if let (Some(n), Some(t), None) = (of("name"), of("type"), of("type_parameters")) {
+                let around = node.parent().filter(|_| cur_type.is_some());
+                named_alias(facts, node, node_text(n, src), node_text(t, src), around);
+            }
+            return;
+        }
         "import_declaration" => {
             let kids = named(node);
             // `import a.b.Logger`, `import a.b.{Logger, X}`: names a type brings in as is.
@@ -355,6 +362,7 @@ fn walk(
             let Some(name_node) = node.child_by_field_name("name") else {
                 return;
             };
+            type_params(node, src, facts);
             let type_name = node_text(name_node, src).to_string();
             let kind = match node.kind() {
                 "trait_definition" => TypeKind::Trait,
@@ -423,17 +431,19 @@ fn walk(
                     }
                 }
             }
+            let self_type = (node.child_by_field_name("body").into_iter())
+                .flat_map(named)
+                .find(|n| n.kind() == "self_type");
             facts.types.push(TypeDef {
                 name: type_name.clone(),
                 kind,
                 supertypes,
                 fields,
                 span: code_span(node),
-                self_types: (node.child_by_field_name("body").into_iter())
-                    .flat_map(named)
-                    .filter(|n| n.kind() == "self_type")
-                    .flat_map(|n| joined_types(n, src))
-                    .collect(),
+                self_types: self_type.map_or_else(Vec::new, |n| joined_types(n, src)),
+                self_name: (self_type.and_then(|n| n.named_child(0)))
+                    .filter(|n| n.kind() == "identifier")
+                    .map(|n| node_text(n, src).to_string()),
                 ..Default::default()
             });
             facts.symbols.extend(values);
@@ -486,6 +496,7 @@ fn walk(
             let Some(name_node) = node.child_by_field_name("name") else {
                 return;
             };
+            type_params(node, src, facts);
             let name = node_text(name_node, src).to_string();
             let kind = SymbolKind::function(cur_type.is_some());
             let params = node
@@ -606,7 +617,14 @@ fn walk(
                 // The value is read before its name exists: `job <- job.next`.
                 let scope = node.parent().and_then(|p| p.parent()).unwrap_or(node);
                 let at = (value.end_byte().saturating_sub(1), node_span(scope));
-                walk_pattern(pat, src, at, cur_type, cur_sym, facts);
+                let arrow = pat.next_sibling().map(|n| node_text(n, src));
+                let element = (parse_receiver(value, src))
+                    .filter(|_| pat.kind() == "identifier" && arrow == Some("<-"))
+                    .map(|xs| ReceiverExpr::Element(Arc::new(xs)));
+                match element {
+                    Some(of) => bind(pat, TypeSource::Receiver(of), at, src, cur_sym, facts),
+                    None => walk_pattern(pat, src, at, cur_type, cur_sym, facts),
+                }
             }
             for kid in kids.into_iter().skip(1) {
                 walk(kid, src, cur_type, cur_sym, facts, bare);
@@ -716,6 +734,40 @@ fn joined_types(node: Node<'_>, src: &[u8]) -> Vec<String> {
             .collect(),
         "identifier" | "operator_identifier" | "refinement" => Vec::new(),
         _ => vec![normalize_type_name(node_text(node, src))],
+    }
+}
+
+/// Records the type parameters of the class or method `node` with their upper bounds.
+fn type_params(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
+    let mut cursor = node.walk();
+    let lists = node.children(&mut cursor);
+    for list in lists.filter(|l| l.kind() == "type_parameters") {
+        let mut inner = list.walk();
+        let mut more = inner.goto_first_child();
+        while more {
+            let n = inner.node();
+            let name = if n.kind() == "identifier" {
+                Some(n)
+            } else {
+                (n.child_by_field_name("name")).filter(|_| n.kind().ends_with("_type_parameter"))
+            };
+            if let Some(name) = name {
+                let scope = Some((node.start_byte(), node.end_byte()));
+                let param = (
+                    node_text(name, src).to_string(),
+                    String::new(),
+                    n.start_byte(),
+                    scope,
+                );
+                facts.generics.type_params.push(param);
+            } else if n.kind() == "upper_bound"
+                && let Some(t) = n.child_by_field_name("type")
+                && let Some(last) = facts.generics.type_params.last_mut()
+            {
+                last.1 = node_text(t, src).to_string();
+            }
+            more = inner.goto_next_sibling();
+        }
     }
 }
 
@@ -840,16 +892,19 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
             // `_.created(1)`: the function is the whole argument the `_` stands in.
             let mut function = node;
             while let around = function.parent()?
-                && !matches!(around.kind(), "arguments" | "block")
+                && !matches!(
+                    around.kind(),
+                    "arguments" | "block" | "parenthesized_expression"
+                )
+                && infix_argument(function).is_none()
             {
-                // In `_ + _.cents` the first `_` is the first parameter.
-                // shortcut: a `_` further in may be either, and stays unknown.
-                if around.start_byte() != node.start_byte() {
-                    return None;
-                }
                 function = around;
             }
-            given_param(function, 0, src)
+            // In `_ + _.cents` the first `_` is the first parameter.
+            // shortcut: a later `_` stays unknown.
+            let before = src.get(function.start_byte()..node.start_byte())?;
+            let mut words = before.split(|b| !b.is_ascii_alphanumeric() && *b != b'_');
+            (!words.any(|w| w == b"_")).then(|| given_param(function, 0, src))?
         }
         "call_expression" => {
             let func = callee_of(node)?;
@@ -893,11 +948,27 @@ const ELEMENT_METHODS: &[&str] = &[
     "withFilter",
 ];
 
+/// `xs` and `map` where `node` is the `f` of `xs map f`.
+fn infix_argument(node: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
+    let call = node.parent().filter(|p| p.kind() == "infix_expression")?;
+    let field = |f: &str| call.child_by_field_name(f);
+    let method = field("operator").filter(|o| o.kind() == "identifier")?;
+    (field("right") == Some(node)).then_some((field("left")?, method))
+}
+
 /// What parameter `index` of the function `node` stands for, where it is the argument of a
 /// collection's method: an element (`xs.foreach(f)`), or what a fold starts with
 /// (`xs.foldLeft(z)(f)`).
 fn given_param(node: Node<'_>, index: usize, src: &[u8]) -> Option<ReceiverExpr> {
     let args = node.parent()?;
+    let whole = match args.kind() {
+        "block" | "parenthesized_expression" if named(args).len() == 1 => args,
+        _ => node,
+    };
+    if let Some((of, method)) = infix_argument(whole) {
+        return (index == 0 && ELEMENT_METHODS.contains(&node_text(method, src)))
+            .then(|| Some(ReceiverExpr::Element(Arc::new(parse_receiver(of, src)?))))?;
+    }
     let call = args.parent()?;
     if call.kind() != "call_expression" || call.child_by_field_name("arguments") != Some(args) {
         return None;

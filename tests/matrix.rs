@@ -19459,10 +19459,10 @@ class Use(p: Part[Hook]) {
 }
 "#,
         )],
-        // Not known to be a `Hook`, yet not left out in silence.
+        // A bounded one is a `Hook`; what is not known to be is still not left out in silence.
         checks: &[
             Has("Hook.created", "// tp-element", "probable"),
-            Has("Hook.created", "// tp-param", "probable"),
+            Has("Hook.created", "// tp-param", "exact: Hook (field)"),
             Has("Hook.created", "// tp-start", "probable"),
         ],
     },
@@ -19498,8 +19498,9 @@ object T { type Handler = Hook }
         ],
         checks: &[
             Has("Hook.created", "// np-load", "exact"),
-            Out("Hook.created", "- Use.scala:3, 4, 5, 6, 7, 8, 9"),
-            Out("Hook.created", "1 call(s)"),
+            Out("Hook.created", "- Use.scala:3, 4, 6, 7, 8, 9"),
+            Has("Hook.created", "gs(0)", "exact: Hook (element)"),
+            Out("Hook.created", "2 call(s)"),
         ],
     },
     Case {
@@ -20144,6 +20145,138 @@ struct Screen: View {
             Has("Mail.Loading.show", "println(l.show())", "exact"),
             Has("Mail.Loading.show", "val s =", "exact"),
             Not("Mail.Loading.show", "val a = |", ""),
+        ],
+    },
+    // A type written through an alias another file declares is the aliased one.
+    Case {
+        lang: "kotlin-alias-of-another-file",
+        files: &[
+            (
+                "a.kt",
+                "package a\nclass Conn { fun close() {} }\nclass Sock { fun close() {} }\ntypealias Handler = Conn\n",
+            ),
+            (
+                "b.kt",
+                "package b\nimport a.Handler\nclass H { fun viaAlias(x: Handler) { x.close() } }\n",
+            ),
+        ],
+        checks: &[
+            Has("Conn.close", "viaAlias", "exact: Conn (param)"),
+            Not("Sock.close", "viaAlias", ""),
+        ],
+    },
+    Case {
+        lang: "swift-aliases-and-type-parameters",
+        files: &[
+            (
+                "a.swift",
+                "class Conn { func close() {} }\nclass Sock { func close() {} }\ntypealias Handler = Conn\nstruct T { typealias Inner = Conn }\nstruct T2 { typealias Inner = Sock }\nclass Box<Elem: Conn> { func bounded(x: Elem) { x.close() } }\nclass Box2<Elem> { func unbounded(x: Elem) { x.close() } }\n",
+            ),
+            (
+                "b.swift",
+                "class H { func viaAlias(x: Handler) { x.close() }\n func viaNested(x: T.Inner) { x.close() }\n func plain(x: Inner) { x.close() } }\n",
+            ),
+        ],
+        checks: &[
+            Has("Conn.close", "viaAlias", "exact: Conn (param)"),
+            Has("Conn.close", "viaNested", "exact: Conn (param)"),
+            Has("Conn.close", "bounded", "exact: Conn (param)"),
+            Not("Sock.close", "viaNested", ""),
+            Out("Sock.close", "2 on a receiver of unknown type"),
+        ],
+    },
+    Case {
+        lang: "swift-subscripts-and-generic-constructions",
+        files: &[(
+            "a.swift",
+            "class Foo<A> { func m() {} }\nclass Bar { func m() {} }\nfunc element(items: [Bar]) { items[0].m() }\nfunc value(d: [String: Bar]) { d[\"a\"]?.m() }\nfunc optional(o: [Bar]?) { o?[0].m() }\nfunc part(items: [Bar]) { items[1...].m() }\nfunc made() { Foo<Int>().m() }\n",
+        )],
+        checks: &[
+            Has("Bar.m", "element", "exact: Bar (element)"),
+            Has("Bar.m", "value", "exact: Bar (element)"),
+            Has("Bar.m", "optional", "exact: Bar (element)"),
+            Not("Bar.m", "part", ""),
+            Has("Foo.m", "made", "exact: Foo (new)"),
+            Has("Foo", "made", ""),
+        ],
+    },
+    Case {
+        lang: "swift-case-of-the-matched-enum",
+        files: &[(
+            "a.swift",
+            "enum E { case x(Int); case y }\nenum F { case x(Int); case q }\nclass Q { var st: E = .y\n func bySwitch(e: E) { switch e { case .x(let y): print(y); case .y: break } }\n func byIf(g: F?) { if case .x(let y) = g { print(y) } }\n func byField() { switch st { case .x(let y): print(y); default: break } }\n func byCall() { switch mk() { case .x(let y): print(y); default: break } } }\n",
+        )],
+        checks: &[
+            Has("E.x", "bySwitch", "exact: E (param)"),
+            Has("E.x", "byField", "exact: E (field)"),
+            Has("F.x", "byIf", "exact: F (param)"),
+            Not("F.x", "bySwitch", ""),
+            Out("F.x", "1 on a receiver of unknown type"),
+        ],
+    },
+    Case {
+        lang: "scala-aliases-and-type-parameters",
+        files: &[
+            (
+                "a.scala",
+                "package a\nclass Conn { def close() = 1 }\nclass Sock { def close() = 2 }\nobject T { type Handler = Conn }\nobject T2 { type Handler = Sock }\n",
+            ),
+            (
+                "b.scala",
+                "package b\nimport a.T.Handler\nimport a.T\nclass H { def viaImport(x: Handler) = x.close()\n def viaObject(x: T.Handler) = x.close()\n def bounded[Elem <: a.Sock](x: Elem) = x.close()\n def unbounded[Elem](x: Elem) = x.close() }\n",
+            ),
+        ],
+        checks: &[
+            Has("Conn.close", "viaImport", "exact: Conn (param)"),
+            Has("Conn.close", "viaObject", "exact: Conn (param)"),
+            Has("Sock.close", "bounded", "exact: Sock"),
+            Not("Sock.close", "viaObject", ""),
+            Out("Conn.close", "1 on a receiver of unknown type"),
+        ],
+    },
+    Case {
+        lang: "scala-members-of-anonymous-classes-and-named-selves",
+        files: &[(
+            "a.scala",
+            "trait R { def m(): Int = 1; def b(): Int }\nobject U { def mk() = new R { def b() = m() } }\ntrait Issues { def im(): Int = 1 }\nclass Other { def im(): Int = 2 }\ntrait S { outer: Issues =>\n  def r() = outer.im()\n}\n",
+        )],
+        checks: &[
+            Has("R.m", "b", "exact: R (this/self)"),
+            Has("Issues.im", "r", "exact: Issues (self type)"),
+            Not("Other.im", "r", ""),
+        ],
+    },
+    Case {
+        lang: "scala-elements-in-infix-calls-loops-and-indexing",
+        files: &[(
+            "a.scala",
+            "package x\ncase class Plain(n: Int) { def m() = 1 }\nclass Two { def m() = 2 }\nobject V {\n  def applied() = Plain(1).m()\n  def infix(xs: List[Plain]) = xs map (_.m())\n  def block(xs: List[Plain]) = xs foreach { x => x.m() }\n  def loop(xs: List[Plain]) = for (h <- xs) yield h.m()\n  def nested(xs: List[List[Plain]]) = xs(0).foreach(z => z.m())\n  def later(xs: List[Plain]) = xs.map(1 + _.m())\n  def second(xs: List[Two]) = xs.foldLeft(0)(_ + _.m())\n}\n",
+        )],
+        checks: &[
+            Has("Plain.m", "applied", "exact: Plain"),
+            Has("Plain.m", "infix", "exact: Plain (element)"),
+            Has("Plain.m", "block", "exact: Plain (element)"),
+            Has("Plain.m", "loop", "exact: Plain (element)"),
+            Has("Plain.m", "nested", "exact: Plain (element)"),
+            Has("Plain.m", "later", "exact: Plain (element)"),
+            Not("Plain.m", "second", ""),
+        ],
+    },
+    Case {
+        lang: "scala-imported-members-outside-a-class",
+        files: &[
+            (
+                "Dir.scala",
+                "package app\nobject Dir { def path(s: String): String = s; val root = \"x\" }\n",
+            ),
+            (
+                "b.scala",
+                "package other\nimport app.Dir._\ndef top() = path(\"a\")\nval z = root\n",
+            ),
+        ],
+        checks: &[
+            Has("Dir.path", "def top", "exact: Dir (import)"),
+            Has("Dir.root", "val z", "exact: Dir (import)"),
         ],
     },
     // C++: a repository's own `begin()` gives no iterator, its `create()` no smart pointer.
@@ -29791,11 +29924,12 @@ func f(_ r: R) {
 "#,
         )],
         checks: &[
-            Has("R.paid", "// switch", "probable"),
-            Has("R.paid", "// if", "probable"),
-            Has("R.paid", "// guard", "probable"),
+            Has("R.paid", "// switch", "exact: R (param)"),
+            Has("R.paid", "// if", "exact: R (param)"),
+            Has("R.paid", "// guard", "exact: R (param)"),
             Has("R.paid", "// for", "probable"),
-            Out("R.shared", "a.swift:6"),
+            Has("R.shared", "// twin", "exact: R (param)"),
+            Not("Q.shared", "// twin", ""),
             Has("R.shared", "// written", "exact"),
             Not("Q.shared", "// written", ""),
             Not("R.paid", "// library", ""),
