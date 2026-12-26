@@ -10194,6 +10194,42 @@ fn calls_judged_last_on_untyped_receivers_are_not_listed() {
     assert!(out.contains("1001 on a receiver of unknown type"), "{out}");
 }
 
+/// Module-level code has no symbol to keep its locals: a name a function or a block around the use
+/// declares is not the function of that name.
+#[test]
+fn a_local_of_module_level_code_is_no_use_of_a_function() {
+    let fx = TempFixture::new("js_module_locals");
+    fx.write("a.js", "export function save() {}\n");
+    fx.write(
+        "b.js",
+        "import { save } from './a';\nlist.each(function (save) {\n  other([save]);\n});\nif (x) {\n  const save = 1;\n  other([save]);\n}\nother([save]);\n",
+    );
+    let out = run_explore(fx.path(), "save");
+    assert!(out.contains("- b.js:9"), "{out}");
+    assert!(
+        !out.contains("- b.js:3") && !out.contains("- b.js:7"),
+        "{out}"
+    );
+}
+
+/// A subtype of a listed subtype is one of a language that can name it.
+#[test]
+fn an_indirect_subtype_is_not_another_languages_class() {
+    let fx = TempFixture::new("indirect_lang");
+    fx.write("Repo.java", "public interface Repo {}\n");
+    fx.write("Leaf.java", "public interface Leaf extends Repo {}\n");
+    fx.write("Impl.kt", "class Impl : Leaf\n");
+    fx.write(
+        "leaf.ts",
+        "class Leaf {}\nexport class Widget extends Leaf {}\n",
+    );
+    let out = run_explore(fx.path(), "Repo");
+    assert!(
+        out.contains("- Impl.kt:1") && !out.contains("leaf.ts:2"),
+        "{out}"
+    );
+}
+
 /// Every call of a chain carries the links before it: reading them again per call made a chain
 /// of n links cost n^2 expressions in the receiver rules (minutes at n = 4000).
 #[test]
@@ -10606,6 +10642,99 @@ fn a_subdirectory_keeps_its_scope() {
             "{out}"
         );
     }
+}
+
+/// A directory named in the query is where the rest is looked for, no list of names.
+#[test]
+fn a_directory_in_the_query_is_its_scope() {
+    for repo in [true, false] {
+        let fx = TempFixture::new("dir_in_query");
+        if repo {
+            fx.write(".git/HEAD", "ref: refs/heads/main\n");
+        }
+        fx.write(
+            "src/resolve/a.rs",
+            "pub fn find(src: u8) { let resolve = src; }\nfn go() { find(1); }\n",
+        );
+        fx.write("src/lang/b.rs", "pub fn find() {}\npub fn only_b() {}\n");
+        fx.write("lib/c.rs", "pub fn find() {}\npub fn far() {}\n");
+        for query in [
+            "src/resolve/ find",
+            "find src/resolve",
+            "src/resolve/, find",
+        ] {
+            let out = run_explore(fx.path(), query);
+            assert!(
+                out.contains("# find — 1 def(s), 1 call(s)")
+                    && out.contains("- src/resolve/a.rs:1 ")
+                    && out.contains("- src/resolve/a.rs:2 in `go`")
+                    && out.contains("src/resolve`"),
+                "{repo} {query}: {out}"
+            );
+        }
+        // Two directories: what is around both.
+        let out = run_explore(fx.path(), "src/resolve/ src/lang/ find");
+        assert!(
+            out.contains("# find — 2 def(s)") && !out.contains("lib/c.rs"),
+            "{repo}: {out}"
+        );
+        let out = run_explore(fx.path(), "src/resolve/ \"let resolve\"");
+        assert!(out.contains("- src/resolve/a.rs:1"), "{repo}: {out}");
+        // Not there: the whole repository, and said.
+        let out = run_explore(fx.path(), "src/resolve/ far");
+        assert!(
+            out.contains("- lib/c.rs:2") && out.contains("no matches in"),
+            "{repo}: {out}"
+        );
+        // In quotes it is text.
+        for query in ["\"in src/resolve here\"", "\"a\" \"in src/resolve here\""] {
+            let out = run_explore(fx.path(), query);
+            assert!(!out.contains("searched"), "{repo} {query}: {out}");
+        }
+    }
+}
+
+/// The directory lies in no repository, or in another one than `path`: its own files' lines
+/// and outlines, files named from `path`, and what `--exclude` hides.
+#[test]
+fn a_directory_in_the_query_outside_the_repository_of_path() {
+    for repo in [true, false] {
+        let fx = TempFixture::new("dir_nested");
+        if repo {
+            fx.write("api/.git/HEAD", "ref: refs/heads/main\n");
+        }
+        fx.write("api/src/a.rs", "pub fn find() {}\n// one line\n");
+        fx.write("api/src/bad.xyz", "find\n");
+        fx.write("web/b.rs", "pub fn find() {}\n");
+        let out = run_explore(fx.path(), "api/src/ find");
+        assert!(
+            out.contains("# find — 1 def(s)") && out.contains("- api/src/a.rs:1 "),
+            "{repo}: {out}"
+        );
+        assert!(!out.contains("api/bad.xyz"), "{repo}: {out}");
+        let out = run_explore(fx.path(), "api/src/ a.rs:2-2");
+        assert!(
+            out.contains("one line") && !out.contains("no matches"),
+            "{repo}: {out}"
+        );
+        for query in ["api/src/ api/src/a.rs", "api/src/ api/src/a.rs find"] {
+            let out = run_explore(fx.path(), query);
+            assert!(
+                out.contains("api/src/a.rs") && !out.contains("not found"),
+                "{repo} {query}: {out}"
+            );
+        }
+    }
+    let fx = TempFixture::new("dir_excluded");
+    fx.write("gen/a.rs", "pub fn hidden_one() {}\n");
+    fx.write("src/b.rs", "pub fn shown() {}\n");
+    let out = Command::new(haluz_bin())
+        .args(["--exclude", "gen/**", "-q", "gen/ hidden_one", "--path"])
+        .arg(fx.path())
+        .output()
+        .expect("run haluz");
+    let out = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.contains("gen/a.rs"), "{out}");
 }
 
 /// The text beside a file's name is looked for in that file.

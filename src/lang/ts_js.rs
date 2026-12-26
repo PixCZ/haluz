@@ -27,6 +27,7 @@ pub const TS_NAMESPACE: &str = "namespace ";
 
 pub(super) fn extract(tree: &Tree, source: &[u8], facts: &mut FileFacts) {
     walk(tree.root_node(), source, None, None, facts);
+    drop_bound_refs(tree.root_node(), source, facts);
     late_values(tree.root_node(), source, facts);
     name_computed_calls(tree.root_node(), source, facts);
     extract_returned_locals(tree.root_node(), source, facts);
@@ -159,7 +160,10 @@ pub(super) fn walk(
             node.end_byte(),
         ));
     }
+    // `parent()` descends from the root: asked last, of the few literals it matters for.
     if cur_sym.is_none()
+        && node.kind() == "object"
+        && (has_fn_member(node, src) || is_component(&facts.path))
         && let Some(wrapped) = default_object(node, src)
         && let Some(name) = file_type(node, src, facts)
     {
@@ -1055,7 +1059,8 @@ pub(super) fn walk(
         // rules tell.
         "variable_declarator" | "pair" => {
             if let Some(v) = node.child_by_field_name("value") {
-                let export = node.parent().is_some_and(|o| is_exported_object(o, src));
+                let export = v.kind() == "identifier"
+                    && node.parent().is_some_and(|o| is_exported_object(o, src));
                 value_ref(v, !export, src, cur_type, cur_sym, facts);
             }
         }
@@ -1181,9 +1186,7 @@ fn value_ref(
                 .and_then(|o| parse_receiver(o, src));
             method_ref(v, name, receiver, src, cur_type, cur_sym)
         }),
-        "identifier" | "shorthand_property_identifier"
-            if allow_ident && !(cur_sym.is_none() && bound_inside(v, src)) =>
-        {
+        "identifier" | "shorthand_property_identifier" if allow_ident => {
             Some(method_ref(v, v, None, src, cur_type, cur_sym))
         }
         _ => None,
@@ -1191,36 +1194,72 @@ fn value_ref(
     facts.method_refs.extend(site);
 }
 
-/// Whether a function or a block around a name in module-level code declares it: such code has
-/// no symbol to keep its locals.
-fn bound_inside(name: Node<'_>, src: &[u8]) -> bool {
-    let text = node_text(name, src);
-    std::iter::successors(name.parent(), |n| n.parent()).any(|n| {
-        let mut names = Vec::new();
-        let patterns = match n.kind() {
-            "statement_block" => (named(n).into_iter())
-                .filter(|d| d.kind().ends_with("_declaration"))
-                .flat_map(|d| match d.child_by_field_name("name") {
-                    Some(own) => vec![own],
-                    None => (named(d).into_iter())
-                        .filter_map(|v| v.child_by_field_name("name"))
-                        .collect(),
-                })
-                .collect(),
-            k if NESTED_FN_KINDS.contains(&k) => (n.child_by_field_name("parameters"))
-                .map(named)
-                .into_iter()
-                .flatten()
-                .map(|p| p.child_by_field_name("pattern").unwrap_or(p))
-                .chain(n.child_by_field_name("parameter"))
-                .collect(),
-            _ => Vec::new(),
-        };
-        for p in patterns {
-            pattern_names(p, src, &mut names);
+/// Drops the names used as values in module-level code that a function or a block around them
+/// declares: such code has no symbol to keep its locals. One pass down to the uses, as `parent()`
+/// descends from the root each time.
+fn drop_bound_refs(root: Node<'_>, src: &[u8], facts: &mut FileFacts) {
+    let loose = |r: &CallSite| {
+        r.receiver.is_none()
+            && r.enclosing_symbol.is_none()
+            && (src.get(r.byte_offset..)).is_some_and(|s| s.starts_with(r.callee_name.as_bytes()))
+    };
+    let mut uses: Vec<(usize, &str)> = (facts.method_refs.iter())
+        .filter(|r| loose(r))
+        .map(|r| (r.byte_offset, r.callee_name.as_str()))
+        .collect();
+    uses.sort_unstable();
+    let mut bound: HashSet<usize> = HashSet::new();
+    let mut todo = vec![(root, &uses[..])];
+    while let Some((n, mut inside)) = todo.pop() {
+        let names = declared_by(n, src);
+        if !names.is_empty() {
+            let of = inside.iter().filter(|(_, u)| names.contains(*u));
+            bound.extend(of.map(|(at, _)| at));
         }
-        names.iter().any(|n| n == text)
-    })
+        let mut c = n.walk();
+        for child in n.named_children(&mut c) {
+            inside = &inside[inside.partition_point(|u| u.0 < child.start_byte())..];
+            let (of, rest) = inside.split_at(inside.partition_point(|u| u.0 < child.end_byte()));
+            if !of.is_empty() {
+                todo.push((child, of));
+            }
+            inside = rest;
+            if inside.is_empty() {
+                break;
+            }
+        }
+    }
+    if !bound.is_empty() {
+        (facts.method_refs).retain(|r| !(loose(r) && bound.contains(&r.byte_offset)));
+    }
+}
+
+/// The names a block's declarations or a function's parameters declare.
+fn declared_by(n: Node<'_>, src: &[u8]) -> HashSet<String> {
+    let patterns = match n.kind() {
+        "statement_block" => (named(n).into_iter())
+            .filter(|d| d.kind().ends_with("_declaration"))
+            .flat_map(|d| match d.child_by_field_name("name") {
+                Some(own) => vec![own],
+                None => (named(d).into_iter())
+                    .filter_map(|v| v.child_by_field_name("name"))
+                    .collect(),
+            })
+            .collect(),
+        k if NESTED_FN_KINDS.contains(&k) => (n.child_by_field_name("parameters"))
+            .map(named)
+            .into_iter()
+            .flatten()
+            .map(|p| p.child_by_field_name("pattern").unwrap_or(p))
+            .chain(n.child_by_field_name("parameter"))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let mut names = Vec::new();
+    for p in patterns {
+        pattern_names(p, src, &mut names);
+    }
+    names.into_iter().collect()
 }
 
 fn is_fn_value(v: Node<'_>) -> bool {
@@ -1816,12 +1855,9 @@ pub(super) fn default_object(node: Node<'_>, src: &[u8]) -> Option<bool> {
     }
 }
 
-/// The name the type of a default-exported literal goes by, the file's; none for a literal
-/// without functions, or when the file declares or imports the name.
+/// The name the type of a default-exported literal goes by, the file's; none when the file
+/// declares or imports the name.
 fn file_type(obj: Node<'_>, src: &[u8], facts: &FileFacts) -> Option<String> {
-    if !has_fn_member(obj, src) && !is_component(&facts.path) {
-        return None;
-    }
     let stem = facts.path.file_stem()?.to_str()?;
     let name = match !is_component(&facts.path) && stem.chars().all(is_ident_dollar) {
         true => stem.to_string(),

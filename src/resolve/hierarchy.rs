@@ -155,9 +155,15 @@ impl QuerySession {
         const DEPTH: usize = 8;
         const NAMES: usize = 200;
         let followed = |f: &FileFacts| !matches!(f.lang, LangId::Go | LangId::Rust);
-        let mut level: Vec<String> = (usages.iter())
-            .filter(|u| u.reason == "implements" && self.files.get(&u.path).is_some_and(followed))
-            .map(|u| u.enclosing.clone())
+        let (mut level, langs): (Vec<String>, Vec<LangId>) = (usages.iter())
+            .filter(|u| u.reason == "implements")
+            .filter_map(|u| Some((u, self.files.get(&u.path).filter(|f| followed(f))?)))
+            .map(|(u, f)| (u.enclosing.clone(), twins::family(f.lang)))
+            .unzip();
+        // A Scala trait has no subtype in JavaScript.
+        let ex: Vec<&str> = (crate::lang::all_languages().iter())
+            .filter(|l| langs.contains(&twins::family(l.id)))
+            .flat_map(|l| l.extensions.iter().copied())
             .collect();
         let mut seen: HashSet<(PathBuf, usize)> =
             usages.iter().map(|u| (u.path.clone(), u.line)).collect();
@@ -183,8 +189,7 @@ impl QuerySession {
             let pat = format!(
                 r"(?m-u)^[^\n]*\b(?:{kw})\b[^\n]*(?:{alt})|^\s*[):,][^\n]*(?:{alt})|^\s*(?:{alt})(?:[^\n;=()]*|[^\n;=]*[,{{]\s*)$"
             );
-            let scan =
-                find_candidate_files(&self.root, &pat, &all_extensions(), MAX_SYMBOL_ONLY_PARSE)?;
+            let scan = find_candidate_files(&self.root, &pat, &ex, MAX_SYMBOL_ONLY_PARSE)?;
             self.note_truncated(scan.total_matched.saturating_sub(scan.files.len()));
             self.load_files_parallel(&scan.files);
             let mut next = Vec::new();

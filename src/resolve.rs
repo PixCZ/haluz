@@ -574,7 +574,7 @@ impl ExploreResult {
             add(&mut c.path);
         }
         for u in &mut self.unclassified {
-            u.prefix = format!("{prefix}/");
+            u.prefix = format!("{prefix}/{}", u.prefix);
         }
     }
 }

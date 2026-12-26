@@ -882,6 +882,10 @@ fn is_absolute_exclude(glob: &str, windows: bool) -> bool {
     path.is_absolute() && path.parent().and_then(Path::parent).is_some() && path.exists()
 }
 
+pub fn has_excludes() -> bool {
+    EXCLUDES.get().is_some()
+}
+
 pub fn set_exclude_base(root: &Path) {
     let _ = EXCLUDE_BASE.set(root.to_path_buf());
 }

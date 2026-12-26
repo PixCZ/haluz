@@ -15,6 +15,114 @@ pub fn explore_structured_with_ceiling(
     req: &ExploreRequest,
     ceiling: Option<&Path>,
 ) -> Result<ExploreResult, String> {
+    match split_dir_tokens(req, ceiling) {
+        Some((base, dir, rest)) => explore_in_named_dir(req.with_query(rest), base, dir, ceiling),
+        None => explore_query(req, ceiling),
+    }
+}
+
+/// `src/resolve/ Type.run "text"`: the directory such a query names (several: the one around
+/// them all), the root its answer's paths are relative to, and the rest of the query. Only words
+/// outside quotes, with a separator, that are a directory under `path` or the repository root.
+fn split_dir_tokens(
+    req: &ExploreRequest,
+    ceiling: Option<&Path>,
+) -> Option<(PathBuf, PathBuf, String)> {
+    if !req.query.contains(['/', '\\']) || crate::vfs::is_unc_or_device_path(&req.path) {
+        return None;
+    }
+    let path = crate::vfs::canonicalize(&req.path).ok()?;
+    if !crate::vfs::is_dir(&path) || is_broad_directory(&path) {
+        return None;
+    }
+    let repo = find_repo_root(&path, ceiling);
+    // shortcut: outside a repository `--exclude` counts from the searched directory, so a
+    // narrower one would show what it hides; pass the base down when someone needs both.
+    if repo.is_none() && crate::vfs::has_excludes() {
+        return None;
+    }
+    let base = repo.unwrap_or_else(|| path.clone());
+    let named = |w: &str| {
+        let w = w.trim_end_matches(',');
+        let dir = |root: &PathBuf| {
+            let dir = root.join(w);
+            crate::vfs::is_dir(&dir)
+                .then(|| validate_path_within_root(&dir, root).ok())
+                .flatten()
+        };
+        (w.contains(['/', '\\']))
+            .then(|| dir(&path).or_else(|| dir(&base)))
+            .flatten()
+    };
+    let q = req.query.as_str();
+    let mut scope: Option<PathBuf> = None;
+    let (mut rest, mut at) = (String::new(), 0);
+    let mut quote: Option<char> = None;
+    for w in q.split_whitespace() {
+        // As in `split_file_token`: the `'` of `don't` opens no quoted text.
+        let opened = || {
+            let mut marks = w.char_indices();
+            let opens = |&(i, c): &(usize, char)| {
+                c == '"' || c == '\'' && (i == 0 || w[..i].ends_with('='))
+            };
+            marks.find(opens).map(|(_, c)| c)
+        };
+        let Some(c) = quote.or_else(opened) else {
+            if let Some(dir) = named(w) {
+                let start = w.as_ptr() as usize - q.as_ptr() as usize;
+                rest.push_str(&q[at..start]);
+                at = start + w.len();
+                scope = match scope {
+                    Some(s) => (s.ancestors().find(|a| dir.starts_with(a))).map(Path::to_path_buf),
+                    None => Some(dir),
+                };
+            }
+            continue;
+        };
+        let odd = w.matches(c).count() % 2 == 1;
+        quote = (odd != quote.is_some()).then_some(c);
+    }
+    rest.push_str(&q[at..]);
+    let rest = rest.trim();
+    (!rest.is_empty()).then_some((base, scope?, rest.to_string()))
+}
+
+/// `req` looked up in `dir`, as with `dir` for its `path`; the paths stay relative to `base`.
+fn explore_in_named_dir(
+    mut req: ExploreRequest,
+    base: PathBuf,
+    dir: PathBuf,
+    ceiling: Option<&Path>,
+) -> Result<ExploreResult, String> {
+    let root = find_repo_root(&dir, ceiling).unwrap_or_else(|| dir.clone());
+    let rel = root.strip_prefix(&base).map(slashed).unwrap_or_default();
+    if rel.is_empty() {
+        req.path = dir;
+        return explore_query(&req, ceiling);
+    }
+    // Outside a repository, or in one nested in `base`: a file named from `base` counts, and the
+    // paths of the answer are the directory's own.
+    let q = req.query.trim();
+    let of_base = split_file_token(q, &dir).is_none() && split_file_token(q, &base).is_some();
+    if !of_base {
+        req.path = dir;
+        if let Ok(mut res) = explore_query(&req, ceiling)
+            && (!res.is_empty() || res.outline || !res.lines.is_empty())
+        {
+            res.prefix_paths(&rel);
+            res.notes.push(format!("searched only `{rel}`"));
+            return Ok(res);
+        }
+    }
+    req.path = base;
+    let mut res = explore_query(&req, ceiling)?;
+    if !of_base {
+        (res.notes).push(format!("no matches in `{rel}`: searched all"));
+    }
+    Ok(res)
+}
+
+fn explore_query(req: &ExploreRequest, ceiling: Option<&Path>) -> Result<ExploreResult, String> {
     crate::vfs::with_query_cache(|| {
         // The names of a list, and what is tried for one not found, read many of the same files.
         let root = crate::vfs::canonicalize(&req.path).unwrap_or_else(|_| req.path.clone());
