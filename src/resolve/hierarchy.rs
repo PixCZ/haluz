@@ -145,6 +145,80 @@ impl QuerySession {
         sup.to_string()
     }
 
+    /// The types below the listed subtypes of a queried type (`class T implements Leaf`, where
+    /// `interface Leaf extends Asked`), whose own line does not name it. Go satisfies interfaces
+    /// by methods, and a Rust type has an `impl` of each trait.
+    pub(super) fn add_indirect_subtypes(
+        &mut self,
+        usages: &mut Vec<MatchedCall>,
+    ) -> Result<(), String> {
+        const DEPTH: usize = 4;
+        const NAMES: usize = 40;
+        let followed = |f: &FileFacts| !matches!(f.lang, LangId::Go | LangId::Rust);
+        let mut level: Vec<String> = (usages.iter())
+            .filter(|u| u.reason == "implements" && self.files.get(&u.path).is_some_and(followed))
+            .map(|u| u.enclosing.clone())
+            .collect();
+        let mut seen: HashSet<(PathBuf, usize)> =
+            usages.iter().map(|u| (u.path.clone(), u.line)).collect();
+        let mut names: HashSet<String> = HashSet::new();
+        for _ in 0..DEPTH {
+            level.retain(|n| names.insert(n.clone()));
+            level.truncate(NAMES);
+            if level.is_empty() {
+                break;
+            }
+            let alt: Vec<String> = level.iter().map(|n| regex_escape(n)).collect();
+            let alt = alt.join("|");
+            // The line naming a supertype has the declaration's keyword, or starts or goes on
+            // the list (`implements A,` over `B {`, Kotlin's `) : B(1) {`).
+            let kw = "class|interface|struct|record|enum|trait|type|object|module|protocol|\
+                      extension|actor|mixin|extends|implements|with|Inherits|Implements";
+            let pat = format!(
+                r"(?m-u)^[^\n]*\b(?:{kw})\b[^\n]*\b(?:{alt})\b|^\s*(?:[):,][^\n]*)?\b(?:{alt})\b[^\n;=]*[,{{]\s*$"
+            );
+            let scan =
+                find_candidate_files(&self.root, &pat, &all_extensions(), MAX_SYMBOL_ONLY_PARSE)?;
+            self.note_truncated(scan.total_matched.saturating_sub(scan.files.len()));
+            self.load_files_parallel(&scan.files);
+            let mut next = Vec::new();
+            for f in scan.files.iter().filter_map(|p| self.files.get(p)) {
+                let ci = f.lang.is_case_insensitive();
+                let src = self.sources.get(&f.path).map_or("", String::as_str);
+                for td in f.types.iter().filter(|_| followed(f)) {
+                    let Some(via) = (td.supertypes.iter().map(|s| normalize_type_name(s)))
+                        .find_map(|s| level.iter().find(|n| eq_name(n, &s, ci)))
+                    else {
+                        continue;
+                    };
+                    let end = td.span.end_line.min(td.span.start_line + 8);
+                    let line = find_token_line_in_span(src, td.span.start_line, end, &[via], ci)
+                        .unwrap_or(td.span.start_line);
+                    if eq_name(&td.name, via, ci) || !seen.insert((f.path.clone(), line)) {
+                        continue;
+                    }
+                    let several = self.twin_homes(via, Some(f)).is_some();
+                    usages.push(MatchedCall {
+                        path: f.path.clone(),
+                        line,
+                        enclosing: td.name.clone(),
+                        confidence: match several {
+                            true => Confidence::Probable,
+                            false => Confidence::Hierarchy,
+                        },
+                        reason: format!("implements via {via}"),
+                        snippet: line_snippet_1based(src, line),
+                        sort_rank: 1,
+                        arity: None,
+                    });
+                    next.push(td.name.clone());
+                }
+            }
+            level = next;
+        }
+        Ok(())
+    }
+
     /// Whether `actual` extends or implements `exp` through types the repo declares.
     pub(super) fn is_subtype_of(&self, actual: &str, exp: &str) -> bool {
         let target = normalize_type_name(exp);

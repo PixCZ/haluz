@@ -50,9 +50,9 @@ pub(super) fn abstract_owner(
     (pure || !has_body && (interface || is_abstract)).then(|| owner.to_string())
 }
 
-/// The types implementing `owner` (defined in `rel`), whose `method` was added or changed. Direct
-/// implementors only: a subclass of an abstract implementor, an anonymous class or a lambda is not
-/// followed.
+/// The types implementing `owner` (defined in `rel`), whose `method` was added or changed: direct
+/// ones and those below an interface or abstract class between; a concrete implementor's
+/// subclass has the method from it. An anonymous class or a lambda is not followed.
 pub(super) fn implementors(
     root: &Path,
     rel: &str,
@@ -68,12 +68,20 @@ pub(super) fn implementors(
     }
     let langs: Vec<LangId> = path_lang(rel).into_iter().collect();
     let mut out: Vec<ImplementorRef> = Vec::new();
+    let mut between: Vec<&str> = Vec::new();
     for c in types.calls.iter().chain(&types.test_calls) {
         let declared_abstract = c
             .snippet
             .split(|ch: char| !ch.is_alphanumeric())
-            .any(|w| matches!(w, "abstract" | "interface" | "trait"));
-        if c.reason != "implements"
+            .any(|w| matches!(w, "abstract" | "interface" | "trait" | "protocol"));
+        let implements = match c.reason.strip_prefix("implements via ") {
+            Some(via) => between.contains(&via),
+            None => c.reason == "implements",
+        };
+        if implements && declared_abstract {
+            between.push(&c.enclosing);
+        }
+        if !implements
             || declared_abstract
             || !caller_lang_compatible(&c.path, &langs)
             || out

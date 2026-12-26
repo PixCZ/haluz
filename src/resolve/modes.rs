@@ -5,6 +5,44 @@ use super::sql::{sql_change, sql_statements};
 use super::*;
 use crate::lang::web::is_component;
 
+/// Android's resource kinds whose resource is a whole file, by its directory under `res/`.
+const RES_DIRS: &[&str] = &[
+    "layout",
+    "drawable",
+    "mipmap",
+    "menu",
+    "navigation",
+    "xml",
+    "raw",
+    "anim",
+    "animator",
+    "font",
+    "transition",
+    "color",
+];
+
+/// The last part of a key with spaces, `New API key` of `common.New API key`: the text after the
+/// first word's dots, so a key's own `.` (`common.Sure? Yes.`) stays in it.
+pub(super) fn spaced_key(query: &str) -> Option<&str> {
+    let (first, _) = query.trim().split_once(' ')?;
+    let (path, _) = first.rsplit_once('.')?;
+    let parts = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.');
+    (!path.is_empty() && path.chars().all(parts)).then(|| &query.trim()[path.len() + 1..])
+}
+
+/// Android's `R.string.title`, in XML `@string/title`, as `string.title`.
+pub(super) fn android_resource(query: &str) -> Option<String> {
+    const IN_FILES: &[&str] = &[
+        "id", "string", "dimen", "style", "plurals", "array", "bool", "integer", "attr",
+    ];
+    let q = query.trim();
+    let (kind, name) = match q.strip_prefix('@') {
+        Some(x) => x.trim_start_matches('+').split_once('/')?,
+        None => q.strip_prefix("R.")?.split_once('.')?,
+    };
+    (IN_FILES.contains(&kind) || RES_DIRS.contains(&kind)).then(|| format!("{kind}.{name}"))
+}
+
 impl QuerySession {
     pub(super) fn explore_single_ident(
         &mut self,
@@ -144,6 +182,7 @@ impl QuerySession {
             }
             let (callees, callee_defs, domain_callees) =
                 self.collect_outgoing_callees(&sym_defs, max_results);
+            self.add_indirect_subtypes(&mut usages)?;
             self.add_go_implementers(&type_defs, &mut usages)?;
             for (path, td) in &type_defs {
                 if let Some(facts) = self.files.get(path) {
@@ -629,16 +668,16 @@ impl QuerySession {
         include_source: bool,
     ) -> Result<Option<ExploreResult>, String> {
         let q = key.trim();
-        // Android's `R.string.title` is `<string name="title">`.
-        let android = q.strip_prefix("R.").filter(|k| k.contains('.'));
-        let q = android.unwrap_or(q);
+        let android = android_resource(q);
+        let q = android.as_deref().unwrap_or(q);
         let key_like = q.len() >= 2
             && q.chars()
                 .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '-' | '@' | '/' | '*'));
-        if !key_like {
+        let spaced = spaced_key(q);
+        if !key_like && spaced.is_none() {
             return Ok(None);
         }
-        let last = q.rsplit('.').next().unwrap_or(q);
+        let last = spaced.unwrap_or_else(|| q.rsplit('.').next().unwrap_or(q));
         let exts: Vec<&str> = crate::lang::all_languages()
             .iter()
             .filter(|l| l.id.is_config())
@@ -672,11 +711,18 @@ impl QuerySession {
                 ));
             }
         }
+        if defs.is_empty() && android.is_some() {
+            defs = self.android_defs(q)?;
+        }
         if defs.is_empty() && calls.is_empty() {
             return Ok(None);
         }
         if android.is_some() {
             calls = self.android_uses(q)?;
+        } else if let Some(own) = spaced {
+            // `tr.common["New API key"]`, `t("New API key", { ns: "common" })`.
+            let uses = [format!("\"{own}\""), format!("'{own}'")];
+            calls.extend(self.literal_uses(own, &uses, &all_extensions())?);
         }
         // `.base: &base` is a key and an anchor on one line: list it once, as the name asked for.
         defs.sort_by_key(|d| d.def.name != q);
@@ -711,6 +757,64 @@ impl QuerySession {
         Ok(Some(res))
     }
 
+    /// Where an Android resource no value file names is defined: `id.title` by the view that
+    /// writes `@+id/title`, `layout.main` by the file `res/layout*/main.xml`.
+    fn android_defs(&mut self, resource: &str) -> Result<Vec<MatchedDef>, String> {
+        let Some((kind, name)) = resource.split_once('.') else {
+            return Ok(Vec::new());
+        };
+        let def = |path: &Path, line: usize, signature: String| {
+            let sym = SymbolDef {
+                name: name.to_string(),
+                owner_type: Some(kind.to_string()),
+                kind: SymbolKind::Variable,
+                signature,
+                span: Span {
+                    start_line: line,
+                    end_line: line,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            MatchedDef::new(path, usize::MAX, &sym)
+        };
+        if kind == "id" {
+            let written = format!("@+id/{name}");
+            let pat = regex_escape(&written);
+            let scan = find_candidate_files(&self.root, &pat, &["xml"], MAX_SCAN_FILES)?;
+            self.load_files_parallel(&scan.files);
+            let mut out = Vec::new();
+            for path in &scan.files {
+                let src = self.sources.get(path).map_or("", String::as_str);
+                // `app:layout_below="@+id/title"` names the view, `android:id=` is on it.
+                let own = |l: &str| {
+                    word_hits(l, &written, false, false)
+                        .any(|at| l[..at].ends_with("android:id=\""))
+                };
+                let lines = src.lines().enumerate().filter(|(_, l)| own(l));
+                out.extend(lines.map(|(i, l)| def(path, i + 1, l.trim().to_string())));
+            }
+            return Ok(out);
+        }
+        if !RES_DIRS.contains(&kind) {
+            return Ok(Vec::new());
+        }
+        // shortcut: an image or font (`res/drawable/logo.png`) is not found; list file names,
+        // not contents, if they are asked for.
+        let files = find_candidate_files(&self.root, "<", &["xml"], usize::MAX)?.files;
+        let named = |p: &&PathBuf| {
+            let dir = |p: Option<&Path>| p?.file_name()?.to_str().map(str::to_string);
+            let of = dir(p.parent()).is_some_and(|d| d.split('-').next() == Some(kind));
+            of && dir(p.parent().and_then(Path::parent)).as_deref() == Some("res")
+                && dir(Some(p)).is_some_and(|f| f.split('.').next() == Some(name))
+        };
+        Ok(files
+            .iter()
+            .filter(named)
+            .map(|p| def(p, 1, format!("@{kind}/{name}")))
+            .collect())
+    }
+
     /// The lines with `R.string.title` or `@string/title` for the resource `string.title`: not
     /// `R.string.title_long`, nor the SDK's `android.R.string.title`.
     fn android_uses(&mut self, resource: &str) -> Result<Vec<MatchedCall>, String> {
@@ -718,6 +822,18 @@ impl QuerySession {
             format!("R.{resource}"),
             format!("@{}", resource.replacen('.', "/", 1)),
         ];
+        let mut exts = all_extensions();
+        exts.push("xml");
+        self.literal_uses(resource, &uses, &exts)
+    }
+
+    /// The lines of files of `exts` with one of the texts `uses` standing for `name`.
+    fn literal_uses(
+        &mut self,
+        name: &str,
+        uses: &[String; 2],
+        exts: &[&str],
+    ) -> Result<Vec<MatchedCall>, String> {
         let whole = |line: &str| {
             let own = |of: &String| {
                 word_hits(line, of, false, false).any(|at| !line[..at].ends_with("android."))
@@ -725,9 +841,7 @@ impl QuerySession {
             uses.iter().any(own)
         };
         let pat = uses.each_ref().map(|u| regex_escape(u)).join("|");
-        let mut exts = all_extensions();
-        exts.push("xml");
-        let scan = find_candidate_files(&self.root, &pat, &exts, MAX_SCAN_FILES)?;
+        let scan = find_candidate_files(&self.root, &pat, exts, MAX_SCAN_FILES)?;
         self.note_truncated(scan.total_matched.saturating_sub(scan.files.len()));
         self.load_files_parallel(&scan.files);
         let mut calls = Vec::new();
@@ -745,7 +859,7 @@ impl QuerySession {
                 let around = (facts.symbols.iter().enumerate())
                     .filter(|(_, s)| (s.span.start_line..=s.span.end_line).contains(&(i + 1)))
                     .min_by_key(|(_, s)| s.span.end_line - s.span.start_line);
-                let site = CallSite::new(resource, None, around.map(|(at, _)| at), i + 1, start);
+                let site = CallSite::new(name, None, around.map(|(at, _)| at), i + 1, start);
                 let label = enclosing_label(facts, &site);
                 calls.push(self.match_at(path, &site, label, Confidence::Exact, "literal match"));
             }

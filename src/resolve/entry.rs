@@ -1,5 +1,6 @@
 //! The public entry points: a query's root and scope, retries, and the run at one root.
 
+use super::modes::{android_resource, spaced_key};
 use super::*;
 
 pub fn explore(req: &ExploreRequest) -> Result<String, String> {
@@ -516,10 +517,13 @@ pub(super) fn explore_at_root(
         return explore_at_root_once(&bare, root, orig_file);
     }
     // `gradle.properties version`: the key of the named configuration file, not a code symbol
-    // of the same name (`a.version()`).
+    // of the same name (`a.version()`); so with an Android
+    // resource (`R.layout.main`) and a key with spaces (`common.New API key`).
     if orig_file
         .and_then(for_path)
         .is_some_and(|l| l.id.is_config())
+        || android_resource(q).is_some()
+        || spaced_key(q).is_some()
     {
         let mut session = QuerySession::new(root.to_path_buf());
         session.prefer_path = orig_file.map(Path::to_path_buf);

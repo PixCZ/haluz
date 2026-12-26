@@ -1020,7 +1020,7 @@ pub(super) fn walk_swift(
             }
             return;
         }
-        "function_declaration" | "init_declaration" => {
+        "function_declaration" | "protocol_function_declaration" | "init_declaration" => {
             let name = if node.kind() == "init_declaration" {
                 "init".to_string()
             } else if let Some(n) = node.child_by_field_name("name") {

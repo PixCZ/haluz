@@ -20453,6 +20453,100 @@ struct Screen: View {
             Not("cs", "int d1", ""),
         ],
     },
+    // A type query lists the classes implementing the asked interface through another type.
+    Case {
+        lang: "subtypes below a listed subtype",
+        files: &[
+            (
+                "A.java",
+                "interface JF { void f(); }\ninterface JG extends JF {}\nclass JT implements JG { public void f() {} }\nclass JU extends JT {}\nclass Other { JT t; }\n",
+            ),
+            (
+                "a.swift",
+                "protocol Fetch { func load() }\nclass Pol: Fetch { func load() {} }\nclass Con: Pol {}\n",
+            ),
+            (
+                "k.kt",
+                "interface KF { fun f() }\nabstract class KG(\n    val a: Int,\n) : KF {\n}\nclass KT(\n    val b: Int,\n) : KG(b), Runnable {\n    override fun f() {}\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("JF", "interface JG extends JF", "exact: implements"),
+            Has(
+                "JF",
+                "class JT implements JG",
+                "hierarchy: implements via JG",
+            ),
+            Has("JF", "class JU extends JT", "hierarchy: implements via JT"),
+            Not("JF", "class Other", ""),
+            Has("Fetch", "class Con: Pol", "hierarchy: implements via Pol"),
+            Def("Fetch.load", "[Fetch] `func load()`"),
+            Has("KF", ") : KG(b), Runnable", "hierarchy: implements via KG"),
+        ],
+    },
+    // `R.layout.main` is the file, `R.id.title` the view that declares it; both also as written in XML.
+    Case {
+        lang: "android resources by file and by id",
+        files: &[
+            (
+                "app/src/main/res/layout/main.xml",
+                "<LinearLayout xmlns:android=\"http://schemas.android.com/apk/res/android\">\n  <TextView android:id=\"@+id/title\" android:text=\"hi\"/>\n  <Button app:layout_below=\"@+id/title\"/>\n</LinearLayout>\n",
+            ),
+            (
+                "app/src/main/res/layout/two.xml",
+                "<FrameLayout>\n  <include layout=\"@layout/main\"/>\n</FrameLayout>\n",
+            ),
+            (
+                "app/src/main/java/A.java",
+                "class A {\n  void c() {\n    setContentView(R.layout.main);\n    find(R.id.title);\n    main();\n  }\n  void main() {}\n}\n",
+            ),
+        ],
+        checks: &[
+            Has(
+                "R.layout.main",
+                "setContentView(R.layout.main)",
+                "exact: literal match",
+            ),
+            Has("R.layout.main", "<include layout", "exact: literal match"),
+            Not("R.layout.main", "main();", ""),
+            Has(
+                "@layout/main",
+                "setContentView(R.layout.main)",
+                "exact: literal match",
+            ),
+            Has("R.id.title", "find(R.id.title)", "exact: literal match"),
+            Def("@+id/title", "android:id=\"@+id/title\""),
+        ],
+    },
+    // `common.New API key` is one key, not four words; its uses name the section or only the key.
+    Case {
+        lang: "config key with spaces",
+        files: &[
+            (
+                "locales/en.json",
+                "{\n  \"common\": {\n    \"New API key\": \"New API key\"\n  }\n}\n",
+            ),
+            (
+                "src/a.ts",
+                "export function whole(t: any) { return t(\"common.New API key\"); }\nexport function byIndex(tr: any) { return tr.common[\"New API key\"]; }\nexport function byNs(t: any) { return t('New API key', { ns: 'common' }); }\nexport function key() { return 1; }\n",
+            ),
+        ],
+        checks: &[
+            Def("common.New API key", "\"New API key\""),
+            Has(
+                "common.New API key",
+                "t(\"common.New API key\")",
+                "exact: literal match",
+            ),
+            Has(
+                "common.New API key",
+                "tr.common[\"New API key\"]",
+                "exact: literal match",
+            ),
+            Has("common.New API key", "ns: 'common'", "exact: literal match"),
+            Out("common.New API key", "1 def(s), 3 call(s)"),
+        ],
+    },
     // C++: a repository's own `begin()` gives no iterator, its `create()` no smart pointer.
     Case {
         lang: "cpp-callee-own-names",
