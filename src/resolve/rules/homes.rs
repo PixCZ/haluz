@@ -1,15 +1,15 @@
 //! Module and declaration-home resolution for rules-only mode (`Homes`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use super::cxx::{CxxScopes, common_ns, cxx_scopes, ns_in};
-use super::go::go_pkg;
+use super::go::{go_pkg, tparam_subst};
 use super::rust::{mod_at, mod_imports};
 use super::types::WRAPPERS;
-use crate::ir::{FileFacts, Import, LangId, SymbolKind, TypeDef};
+use crate::ir::{FileFacts, Import, LangId, SymbolKind, TypeDef, split_top_level};
 use crate::resolve::twins::{GLOBAL, match_ns};
 
 // ---- Modules and homes (rules-only mode): which declaration a type name written in a file
@@ -91,6 +91,9 @@ type Pinned = HashMap<usize, HashMap<String, Option<String>>>;
 /// block's: none) and, written in a block or a class body, the bytes where it is meant.
 type Aliases<'a> = HashMap<&'a str, Vec<(&'a str, usize, String, Option<(usize, usize)>)>>;
 
+/// See `Generics::rust_aliases`.
+type RustAlias = (String, Vec<String>, String);
+
 /// The loaded files' declarations and module layout, for pinning type names.
 pub(in crate::resolve) struct Homes<'a> {
     pub(super) files: &'a [(&'a FileFacts, &'a str)],
@@ -122,6 +125,9 @@ pub(in crate::resolve) struct Homes<'a> {
     ns_decl: HashMap<&'a str, Vec<(usize, String)>>,
     /// C++: `typedef Repo R;` / `using R = Repo;` by name.
     aliases: Aliases<'a>,
+    /// Rust: the names of `Generics::rust_aliases`.
+    rust_aliases: HashSet<&'a str>,
+    alias_depth: Cell<u8>,
     /// Go: a package is a directory; the loaded files of each.
     go: bool,
     by_dir: HashMap<&'a Path, Vec<usize>>,
@@ -292,6 +298,11 @@ impl<'a> Homes<'a> {
             ns_of,
             ns_decl,
             aliases,
+            rust_aliases: (files.iter())
+                .flat_map(|(f, _)| &f.generics.rust_aliases)
+                .map(|a| a.0.as_str())
+                .collect(),
+            alias_depth: Cell::new(0),
             go,
             by_dir,
             dart,
@@ -1130,6 +1141,57 @@ impl<'a> Homes<'a> {
             })
     }
 
+    /// Rust: the alias of a type with arguments that `n` written in `fi` leads to, and its file;
+    /// none when two declarations of it (`cfg`) differ.
+    fn rust_alias(&self, fi: usize, n: &str) -> Option<(usize, &'a RustAlias)> {
+        let mut at = vec![(fi, *self.rust_aliases.get(n)?)];
+        for _ in 0..8 {
+            let mut found = at.iter().flat_map(|&(fi, n)| {
+                let of = self.files.get(fi).map(|f| &f.0.generics.rust_aliases);
+                (of.into_iter().flatten().filter(move |a| a.0 == n)).map(move |a| (fi, a))
+            });
+            if let Some(one) = found.next() {
+                return found.all(|(_, a)| a == one.1).then_some(one);
+            }
+            at = (at.iter())
+                .flat_map(|&(fi, n)| self.means_next(fi, n))
+                .collect();
+        }
+        None
+    }
+
+    /// What `n` with the arguments that start `rest` stands for, and the length of those:
+    /// `Shared<View>` of `type Shared<T> = Arc<Mutex<T>>` is `Arc<Mutex<View>>`.
+    fn unaliased(&self, fi: usize, n: &str, rest: &str, pos: usize) -> Option<(String, usize)> {
+        let (home, (_, params, of)) = self.rust_alias(fi, n)?;
+        // shortcut: an alias of an alias is followed 4 times, so one that leads to itself ends.
+        let depth = self.alias_depth.get();
+        if depth == 4 {
+            return None;
+        }
+        let args = rest.strip_prefix('<').and_then(|r| {
+            let mut depth = 1;
+            let end = r.char_indices().find(|(i, c)| {
+                depth += i32::from(*c == '<') - i32::from(*c == '>' && !r[..*i].ends_with('-'));
+                depth == 0
+            })?;
+            Some(&r[..end.0])
+        });
+        let given: Vec<String> = (split_top_level(args.unwrap_or(""), ',').into_iter())
+            .map(|a| a.trim())
+            .filter(|a| !a.is_empty() && !a.starts_with('\''))
+            .map(|a| self.rewrite(fi, a, pos).unwrap_or_else(|| a.to_string()))
+            .collect();
+        self.alias_depth.set(depth + 1);
+        let of = self.rewrite(home, of, 0).unwrap_or_else(|| of.clone());
+        self.alias_depth.set(depth);
+        let by: Vec<(&str, &str)> = (params.iter().map(String::as_str))
+            .zip(given.iter().map(String::as_str))
+            .collect();
+        let of = tparam_subst(&of, &by).unwrap_or(of);
+        Some((of, args.map_or(0, |a| a.len() + 2)))
+    }
+
     /// Type text `t` written in `fi` with its names pinned; `None` when nothing changes.
     pub(super) fn rewrite(&self, fi: usize, t: &str, pos: usize) -> Option<String> {
         let is_tok = |c: char| {
@@ -1155,7 +1217,13 @@ impl<'a> Homes<'a> {
                 true => t.get(start - 2..start + tok.len()).unwrap_or(tok),
                 false => tok,
             };
+            let alias = match tok.contains("::") || self.rust_aliases.is_empty() {
+                true => None,
+                false => self.unaliased(fi, tok, &t[start + tok.len()..], pos),
+            };
+            let taken = alias.as_ref().map_or(0, |a| a.1);
             let new = match tok.contains("::") {
+                _ if alias.is_some() => alias.map(|a| a.0),
                 _ if self.go => memo(&self.pinned, fi, tok, || self.pin_go(fi, tok)),
                 _ if self.dart => memo(&self.pinned, fi, tok, || self.pin_dart(fi, tok)),
                 _ if self.session.is_some() => self.pin_session(fi, tok, pos),
@@ -1165,7 +1233,7 @@ impl<'a> Homes<'a> {
                 false if self.std_prelude(fi, tok, pos) => Some(format!("{tok}@{LIB}")),
                 false => self.pin(fi, tok),
             };
-            at = start + tok.len();
+            at = start + tok.len() + taken;
             if let Some(r) = new {
                 let o = out.get_or_insert_with(String::new);
                 o.push_str(&t[copied..start]);

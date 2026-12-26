@@ -286,6 +286,11 @@ pub(super) fn targ_raw(t: &str, i: usize) -> Option<&str> {
     args.into_iter()
         .map(str::trim)
         .filter(|a| !a.starts_with('\''))
+        // Rust `Iterator<Item = T>`
+        .map(|a| match a.strip_prefix("Item").map(str::trim_start) {
+            Some(of) => of.strip_prefix('=').map_or(a, str::trim_start),
+            None => a,
+        })
         .nth(i)
 }
 
@@ -364,9 +369,10 @@ pub(super) fn parts(t: &str, cxx: bool) -> Parts<'_> {
     let k = key(t).filter(|_| !cxx);
     (
         head(t, cxx),
-        elem(t, cxx),
+        elem(t, cxx).filter(|e| head(e, cxx) != "_"),
         args,
-        held(t).filter(|_| !cxx),
+        // Of `Option<Vec<_>>` neither the vector nor its element is the type to go by.
+        held(t).filter(|h| !cxx && !elem(h, cxx).is_some_and(|e| head(e, cxx) == "_")),
         k,
         func_ret(t).filter(|_| !cxx),
     )

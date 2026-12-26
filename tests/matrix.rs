@@ -20336,6 +20336,63 @@ struct Screen: View {
             Not("Conn.close", "fn c2", "exact"),
         ],
     },
+    // An alias kept no arguments: what the vector or the mutex holds was lost.
+    Case {
+        lang: "rust-aliases-of-generic-types",
+        files: &[
+            (
+                "src/lib.rs",
+                "mod conn;\nuse crate::conn::{Conn, Conns, Shr, Res3, Pair};\nuse std::sync::{Arc, Mutex};\ntype Own = Vec<Conn>;\ntype Sh = Arc<Mutex<Conn>>;\ntype Map<V> = std::collections::HashMap<String, V>;\nfn a1(c: Own) { c[0].close(); }\nfn a2(c: Own) { for x in c { x.close(); } }\nfn a3(c: Sh) { c.lock().unwrap().close(); }\nfn a4(c: Conns) { c[0].close(); }\nfn a5(c: Shr<Conn>) { c.lock().unwrap().close(); }\nfn a6(c: Res3<i32>) { c.unwrap().close(); }\nfn a7(c: Map<Conn>) { c.get(\"a\").unwrap().close(); }\nfn a8(c: Pair<i32, Conn>) { c.1.close(); }\nfn a9(c: Vec<Res3<u8>>) { for x in c { x.unwrap().close(); } }\nfn b1(c: Shr<Other>) { c.lock().unwrap().close(); }\nstruct Other;\nimpl Other { pub fn close(&self) {} }\n",
+            ),
+            (
+                "src/conn.rs",
+                "use std::sync::{Arc, Mutex};\npub struct Conn;\nimpl Conn { pub fn close(&self) {} }\npub type Conns = Vec<Conn>;\npub type Shr<T> = Arc<Mutex<T>>;\npub type Res3<E> = Result<Conn, E>;\npub type Pair<A, B> = (A, B);\n",
+            ),
+        ],
+        checks: &[
+            Has("Conn.close", "fn a1", "exact: Conn (element)"),
+            Has("Conn.close", "fn a2", "exact: Conn (element)"),
+            Has("Conn.close", "fn a3", "exact: Conn"),
+            Has("Conn.close", "fn a4", "exact: Conn (element)"),
+            Has("Conn.close", "fn a5", "exact: Conn"),
+            Has("Conn.close", "fn a6", "exact: Conn"),
+            Has("Conn.close", "fn a7", "exact: Conn"),
+            Has("Conn.close", "fn a8", "exact: Conn"),
+            Has("Conn.close", "fn a9", "exact: Conn"),
+            Not("Conn.close", "fn b1", ""),
+            Has("Other.close", "fn b1", "exact: Other"),
+        ],
+    },
+    Case {
+        lang: "rust-items-of-impl-iterators",
+        files: &[(
+            "src/lib.rs",
+            "pub struct Conn;\nimpl Conn { pub fn close(&self) {} }\nfn it(v: &[Conn]) -> impl Iterator<Item = &Conn> + '_ { v.iter() }\nfn bx() -> Box<dyn Iterator<Item=Conn>> { todo!() }\nfn d1(v: &[Conn]) { for x in it(v) { x.close(); } }\nfn d2(v: &[Conn]) { it(v).for_each(|x| x.close()); }\nfn d3() { bx().next().unwrap().close(); }\nfn d4(i: impl IntoIterator<Item = Conn>) { for x in i { x.close(); } }\n",
+        )],
+        checks: &[
+            Has("Conn.close", "fn d1", "exact: Conn (element)"),
+            Has("Conn.close", "fn d2", "exact: Conn (element)"),
+            Has("Conn.close", "fn d3", "exact: Conn"),
+            Has("Conn.close", "fn d4", "exact: Conn (element)"),
+            NoOut("d1", "Item ="),
+        ],
+    },
+    // `Vec<_>` holds what is collected; what the code does not tell is counted, not left out.
+    Case {
+        lang: "rust-collected-vectors",
+        files: &[(
+            "src/lib.rs",
+            "pub struct Conn;\nimpl Conn { pub fn close(&self) {} pub fn ok(&self) -> bool { true } }\npub struct Two;\nimpl Two { pub fn close(&self) {} }\nfn d1(b: &[Conn]) { let v: Vec<_> = b.iter().filter(|c| c.ok()).collect(); for x in v { x.close(); } }\nfn d2(b: &[Conn]) { let v = b.iter().collect::<Vec<_>>(); v[0].close(); }\nfn d3(b: &[Conn]) { b.iter().collect::<Vec<_>>().first().unwrap().close(); }\nfn e1(b: &[Conn]) { let v: Result<Conn, _> = b.go(); v.unwrap().close(); }\nfn e2(b: &[Conn]) { let v: Vec<_> = b.iter().map(|c| c.go()).collect(); v[0].close(); }\nfn e3(b: &[Conn]) { let v: Option<Vec<_>> = b.go(); v.unwrap()[0].close(); }\nfn e4(b: &[Conn]) { let v: Vec<_> = b.go(); v.first().unwrap().close(); }\nfn e5(b: &[Conn]) { let v: Result<_, E> = b.go(); v.unwrap().close(); }\n",
+        )],
+        checks: &[
+            Has("Conn.close", "fn d1", "exact: Conn (element)"),
+            Has("Conn.close", "fn d2", "exact: Conn (element)"),
+            Has("Conn.close", "fn d3", "exact: Conn"),
+            Has("Conn.close", "fn e1", "exact: Conn"),
+            Out("Two.close", "- src/lib.rs:9, 10, 11, 12"),
+            Out("Two.close", "0 call(s)"),
+        ],
+    },
     // C++: a repository's own `begin()` gives no iterator, its `create()` no smart pointer.
     Case {
         lang: "cpp-callee-own-names",

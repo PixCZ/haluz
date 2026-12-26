@@ -143,11 +143,11 @@ pub(super) fn go_tparam_subst(t: &str, tps: &[(&str, &str)]) -> Option<String> {
         return None;
     }
     // Twice: a core type (`S` -> `[]E`) names a parameter itself.
-    let once = go_tparam_subst_once(t, tps)?;
-    Some(go_tparam_subst_once(&once, tps).unwrap_or(once))
+    let once = tparam_subst(t, tps)?;
+    Some(tparam_subst(&once, tps).unwrap_or(once))
 }
 
-fn go_tparam_subst_once(t: &str, tps: &[(&str, &str)]) -> Option<String> {
+pub(super) fn tparam_subst(t: &str, tps: &[(&str, &str)]) -> Option<String> {
     let ident = |c: char| c.is_alphanumeric() || c == '_';
     let (mut out, mut last, mut at) = (String::new(), 0, 0);
     while let Some(i) = t.get(at..).and_then(|r| r.find(ident)).map(|i| at + i) {

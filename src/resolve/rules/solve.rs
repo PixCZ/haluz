@@ -1606,14 +1606,15 @@ pub(super) fn solve(
     };
     // C++: what an outside template gives may be its argument (`v.begin()` of `vector<Db>`): not
     // so for one of no repository type.
-    // OutsideOnly(t) <- !Flag(5) or !(Targ(t, _, a), TypeDecl(head(a))).
+    // Rust: what a `Vec<_>` gives is not told either.
+    // OutsideOnly(t) <- !(Flag(5), Targ(t, _, a), TypeDecl(head(a))),
+    //     !(Flag(4), Targ(t, _, a), (head(a) == "_")).
+    let untold = |h: Id| k.trait_supers && strs.strs.get(h as usize).is_some_and(|s| s == "_");
+    let own = |h: Id| untold(h) || k.cxx && set(&type_decl, h);
     let holds_own = |b: Id| {
-        k.cxx
-            && get(&expr_type, b).any(|t| {
-                (0..4).any(|i| {
-                    get(&f.targ, (t, i)).any(|a| get(&f.head, a).any(|h| set(&type_decl, h)))
-                })
-            })
+        (k.cxx || k.trait_supers)
+            && get(&expr_type, b)
+                .any(|t| (0..4).any(|i| get(&f.targ, (t, i)).any(|a| get(&f.head, a).any(own))))
     };
     let undeclared_head = |b: Id| get(&expr_head, b).any(|h| !set(&type_decl, h)) && !holds_own(b);
     let mut ext_seed: Vec<(Id, ())> = Vec::new();

@@ -117,6 +117,10 @@ fn walk<'t>(
                 {
                     let of = normalize_type_name(node_text(t, src));
                     (facts.generics.rust_wraps).push((node_text(n, src).to_string(), of));
+                } else if matches!(t.kind(), "generic_type" | "tuple_type" | "array_type") {
+                    let own = own.into_iter().map(|p| p.0).collect();
+                    let of = node_text(t, src).to_string();
+                    (facts.generics.rust_aliases).push((node_text(n, src).to_string(), own, of));
                 }
                 type_alias_import(facts, node_text(n, src), node_text(t, src));
             }
@@ -1591,6 +1595,23 @@ fn bind_element(
     bind_pattern(pat, incoming, cur_type, src, imports, false, out);
 }
 
+/// The written type `ty` of `value`; `Vec<_>` of a `collect()` holds what is collected.
+fn written_or_collected(ty: &str, value: Option<Node<'_>>, src: &[u8]) -> TypeSource {
+    let held = ty.trim().strip_suffix('>').and_then(|t| t.split_once('<'));
+    let all = held.filter(|h| matches!(h.1.trim(), "_" | "&_")).and(value);
+    let all = all.and_then(|v| v.child_by_field_name("function"));
+    let (func, _) = all.map_or((None, Vec::new()), |f| {
+        let (f, args) = callee(unwrap_parens(f), src);
+        (Some(f), args)
+    });
+    func.filter(|f| f.child_by_field_name("field").map(|n| node_text(n, src)) == Some("collect"))
+        .and_then(|f| parse_receiver(f.child_by_field_name("value")?, src))
+        .map_or_else(
+            || TypeSource::Explicit(TypeRef::from_raw(ty)),
+            TypeSource::Receiver,
+        )
+}
+
 fn extract_let(
     node: Node<'_>,
     src: &[u8],
@@ -1602,7 +1623,8 @@ fn extract_let(
         return;
     };
     let source = if let Some(ty) = node.child_by_field_name("type") {
-        Some(TypeSource::Explicit(TypeRef::from_raw(node_text(ty, src))))
+        let value = node.child_by_field_name("value");
+        Some(written_or_collected(node_text(ty, src), value, src))
     } else {
         node.child_by_field_name("value").and_then(|val| {
             infer_expr_source(val, src).or_else(|| {
@@ -3828,7 +3850,7 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
                     if method == "collect"
                         && let [t] = type_args.as_slice()
                     {
-                        return Some(TypeSource::Explicit(TypeRef::from_raw(t)));
+                        return Some(written_or_collected(t, Some(node), src));
                     }
                     let receiver = func
                         .child_by_field_name("value")
@@ -4096,6 +4118,14 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                         && let [t] = type_args.as_slice()
                     {
                         return Some(ReceiverExpr::Constructed(t.clone()));
+                    }
+                    if method == "collect"
+                        && let [t] = type_args.as_slice()
+                    {
+                        return Some(match written_or_collected(t, Some(node), src) {
+                            TypeSource::Receiver(r) => r,
+                            _ => ReceiverExpr::Constructed(t.clone()),
+                        });
                     }
                     let receiver = func
                         .child_by_field_name("value")

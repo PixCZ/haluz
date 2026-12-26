@@ -1287,6 +1287,9 @@ pub struct Generics {
     /// Rust: `type Res<T, ..> = Result<T, ..>`: an alias whose first type parameter is the first
     /// argument of the type it names, and that type's name.
     pub rust_wraps: Vec<(String, String)>,
+    /// Rust: the other aliases of a type with arguments (`type Conns = Vec<Conn>`,
+    /// `type Shared<T> = Arc<Mutex<T>>`): name, type parameters, the type as written.
+    pub rust_aliases: Vec<(String, Vec<String>, String)>,
     /// Rust: the calls the source does not write (see [`RustImplied`]).
     pub rust_implied: Vec<RustImplied>,
     /// Rust: the byte of a `*x` whose operand is no reference; `true`: an owned value.

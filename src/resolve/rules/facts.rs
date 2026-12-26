@@ -590,8 +590,11 @@ impl<'a> Builder<'a> {
     pub(super) fn ty(&mut self, t: &'a str, s: Id, at: usize) -> Id {
         let e = self.node(s, at);
         self.at = at;
-        let t = self.t(t);
-        self.i.e_ty.push((e, t));
+        // Rust: `let r: Result<_> = ..` does not tell the type.
+        if !t.contains('_') || head(t, self.cxx) != "_" {
+            let t = self.t(t);
+            self.i.e_ty.push((e, t));
+        }
         e
     }
 
