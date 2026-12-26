@@ -2692,7 +2692,7 @@ pub(super) fn walk_lua(
             {
                 let line = meth.start_position().row + 1;
                 facts.calls.push(CallSite {
-                    receiver: chain_receiver(tbl, src, "table", "field"),
+                    receiver: Some(lua_receiver(tbl, src)),
                     ..CallSite::new(
                         node_text(meth, src),
                         cur_type,
@@ -2715,6 +2715,31 @@ pub(super) fn walk_lua(
     for ch in node.named_children(&mut c) {
         walk_lua(ch, src, cur_type, cur_sym, facts);
     }
+}
+
+/// The receiver of a member: an expression of a form not read is `Unknown`, never none.
+fn lua_receiver(node: Node<'_>, src: &[u8]) -> ReceiverExpr {
+    let parse = || {
+        if node.kind() == "function_call"
+            && let Some(f) = node.child_by_field_name("name")
+        {
+            let of = f.child_by_field_name("table");
+            let name = (f.child_by_field_name("method")).or(f.child_by_field_name("field"));
+            // `Conn.new()` makes a `Conn`.
+            if let Some(t) = of
+                && name.is_some_and(|n| node_text(n, src) == "new")
+            {
+                return Some(ReceiverExpr::Constructed(node_text(t, src).to_string()));
+            }
+            return Some(ReceiverExpr::call(
+                of.map(|t| Arc::new(lua_receiver(t, src))),
+                node_text(name.unwrap_or(f), src).to_string(),
+                named_child_count(node.child_by_field_name("arguments")),
+            ));
+        }
+        chain_receiver(node, src, "table", "field")
+    };
+    memo_receiver(node, src, 0, parse).unwrap_or(ReceiverExpr::Unknown)
 }
 
 /// Name, function and statement nodes of `function M.f()`, `local f = function()` or
@@ -2977,17 +3002,10 @@ pub(super) fn walk_zig(
                 {
                     // `Order{ .x = 1 }`.
                     Some(TypeSource::Constructed(written_type(t, src)))
-                } else if let Some(val) = value_node
-                    && val.kind() == "call_expression"
-                    && let Some(f) = val.child_by_field_name("function")
-                {
-                    Some(TypeSource::call(
-                        None,
-                        normalize_type_name(node_text(f, src)),
-                        0,
-                    ))
                 } else {
-                    None
+                    (value_node.map(|v| zig_receiver(v, src)))
+                        .filter(|r| !matches!(r, ReceiverExpr::Unknown))
+                        .map(TypeSource::Receiver)
                 };
                 if let Some(s) = source {
                     facts.symbols[sym_idx].locals.push(LocalBinding::new(
@@ -3058,7 +3076,7 @@ pub(super) fn walk_zig(
             let Some(name) = fn_name else { return };
             let ret = node
                 .child_by_field_name("type")
-                .map(|t| TypeRef::from_raw(node_text(t, src)));
+                .map(|t| zig_type(node_text(t, src)));
             let sym_idx = facts.symbols.len();
             facts.symbols.push(SymbolDef {
                 name,
@@ -3075,6 +3093,27 @@ pub(super) fn walk_zig(
             }
             return;
         }
+        // `if (o) |c|`, `while (it.next()) |c|`, `for (all, 0..) |c, i|`
+        "if_statement" | "if_expression" | "while_statement" | "for_statement" => {
+            let named: Vec<_> = node.named_children(&mut node.walk()).collect();
+            if let Some(sym_idx) = cur_sym
+                && let Some(at) = named.iter().position(|n| n.kind() == "payload")
+            {
+                for (name, of) in named[at].named_children(&mut named[at].walk()).zip(&named) {
+                    let of = zig_receiver(*of, src);
+                    facts.symbols[sym_idx].locals.push(LocalBinding::new(
+                        node_text(name, src),
+                        name.start_byte(),
+                        node_span(node),
+                        if node.kind() == "for_statement" {
+                            TypeSource::ElementOf(of)
+                        } else {
+                            TypeSource::Receiver(of)
+                        },
+                    ));
+                }
+            }
+        }
         "call_expression" => {
             if let Some(func) = node.child_by_field_name("function")
                 && func.kind() == "field_expression"
@@ -3084,9 +3123,8 @@ pub(super) fn walk_zig(
                 )
             {
                 let line = mem.start_position().row + 1;
-                let recv = chain_receiver(obj, src, "object", "member");
                 facts.calls.push(CallSite {
-                    receiver: recv,
+                    receiver: Some(zig_receiver(obj, src)),
                     ..CallSite::new(
                         node_text(mem, src),
                         cur_type,
@@ -3116,6 +3154,76 @@ pub(super) fn walk_zig(
 /// `?*Order`, `!Order`: optional, pointer and error-union markers are not part of the type name.
 fn zig_type(raw: &str) -> TypeRef {
     TypeRef::from_raw(raw.trim_start_matches(['?', '*', '!', '&']))
+}
+
+/// The receiver of a member: an expression of a form not read is `Unknown`, never none.
+fn zig_receiver(node: Node<'_>, src: &[u8]) -> ReceiverExpr {
+    let of = |field: &str| {
+        let of = node.child_by_field_name(field);
+        of.map_or(ReceiverExpr::Unknown, |n| zig_receiver(n, src))
+    };
+    let parse = || match node.kind() {
+        // `(o)`, `try f()`, `f() catch return`, `o.?`, `p.*`
+        "parenthesized_expression"
+        | "try_expression"
+        | "catch_expression"
+        | "null_coercion_expression"
+        | "dereference_expression" => Some(zig_receiver(node.named_child(0)?, src)),
+        "binary_expression" if node.child_by_field_name("operator")?.kind() == "orelse" => {
+            Some(of("left"))
+        }
+        // `&all[0]`
+        "unary_expression" if node_text(node, src).starts_with('&') => {
+            Some(zig_receiver(node.named_child(0)?, src))
+        }
+        "index_expression" => {
+            // `all[1..]` is still the collection.
+            let part = node.child_by_field_name("index")?.kind() == "range_expression";
+            Some(match of("object") {
+                ReceiverExpr::Unknown => ReceiverExpr::Unknown,
+                all if part => all,
+                all => ReceiverExpr::Element(Arc::new(all)),
+            })
+        }
+        // `@as(Conn, x)`
+        "builtin_function" => {
+            let ty = node.named_child(1)?.named_child(0)?;
+            (node_text(node.named_child(0)?, src) == "@as")
+                .then(|| zig_type(node_text(ty, src)).raw)
+                .map(ReceiverExpr::Cast)
+        }
+        "call_expression" => {
+            let args = named_child_count(Some(node)).saturating_sub(1);
+            let f = node.child_by_field_name("function")?;
+            let (recv, name) = match f.child_by_field_name("member") {
+                Some(m) => {
+                    let of = zig_receiver(f.child_by_field_name("object")?, src);
+                    (Some(Arc::new(of)), m)
+                }
+                None if f.kind() == "identifier" => (None, f),
+                None => return None,
+            };
+            let name = node_text(name, src).to_string();
+            Some(ReceiverExpr::call(recv, name, args))
+        }
+        "struct_initializer" => {
+            let of = written_type(node.named_child(0)?, src);
+            Some(ReceiverExpr::Constructed(of))
+        }
+        // `httpz.Request`: a type of an imported file, by the capital every Zig type has.
+        "field_expression"
+            if let Some(ty) = node.child_by_field_name("member")
+                && node_text(ty, src).starts_with(|c: char| c.is_ascii_uppercase()) =>
+        {
+            Some(ReceiverExpr::Ident(node_text(ty, src).to_string()))
+        }
+        _ => chain_receiver(node, src, "object", "member").or_else(|| {
+            let name = node.child_by_field_name("member")?;
+            let of = Arc::new(of("object"));
+            Some(ReceiverExpr::Field(of, node_text(name, src).to_string()))
+        }),
+    };
+    memo_receiver(node, src, 0, parse).unwrap_or(ReceiverExpr::Unknown)
 }
 
 fn chain_receiver(node: Node<'_>, src: &[u8], obj: &str, member: &str) -> Option<ReceiverExpr> {

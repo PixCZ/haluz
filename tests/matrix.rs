@@ -20279,6 +20279,63 @@ struct Screen: View {
             Has("Dir.root", "val z", "exact: Dir (import)"),
         ],
     },
+    // A receiver that is no plain name was left out in silence.
+    Case {
+        lang: "zig-receivers-of-every-form",
+        files: &[(
+            "a.zig",
+            "const Conn = struct {\n    const Self = @This();\n    next: ?*Conn,\n    all: []Conn,\n    pub fn close(self: *Conn) void { _ = self; }\n    pub fn init() Conn { return Conn{}; }\n    pub fn make() !Self { return Self{}; }\n    pub fn peer(self: *Self) ?*Conn { return self.next; }\n};\nconst Sock = struct { pub fn close(self: *Sock) void { _ = self; } pub fn pop(self: *Sock) ?Conn { _ = self; return null; } };\nfn f1(t: []Conn) void { t[0].close(); }\nfn f2(o: ?Conn) void { (o orelse return).close(); }\nfn f3() !void { (try Conn.make()).close(); }\nfn f4() !void { const c = try get(); c.close(); }\nfn f5(c: *Conn) void { c.peer().?.close(); }\nfn f6(c: *Conn) void { if (c.peer()) |p| { p.close(); } }\nfn f7(s: *Sock) void { while (s.pop()) |c| { c.close(); } }\nfn f8(t: []const Conn) void { for (t, 0..) |*c, i| { c.close(); _ = i; } }\nfn f9(t: [4]Conn) void { const c = &t[0]; c.close(); }\nfn g1(t: []Conn) void { const u = t[1..]; u[0].close(); }\nfn g2(x: anytype) void { @as(Conn, x).close(); }\nfn g3() void { const f = std.fs.cwd(); f.close(); }\nfn g4(m: std.AutoHashMap(u8, Conn)) void { m.get(1).?.close(); }\nfn get() !Conn { return Conn{}; }\n",
+        )],
+        checks: &[
+            Has("Conn.close", "t[0].close", "exact: Conn (element)"),
+            Has("Conn.close", "orelse", "exact: Conn (param)"),
+            Has("Conn.close", "try Conn.make", "exact: Conn"),
+            Has("Conn.close", "try get", "exact: Conn"),
+            Has("Conn.close", "fn f5", "exact: Conn"),
+            Has("Conn.close", "fn f6", "exact: Conn"),
+            Has("Conn.close", "fn f7", "exact: Conn"),
+            Has("Conn.close", "fn f8", "exact: Conn (element)"),
+            Has("Conn.close", "fn f9", "exact: Conn (element)"),
+            Has("Conn.close", "fn g1", "exact: Conn (element)"),
+            Has("Conn.close", "fn g2", "exact: Conn (cast)"),
+            Out("Conn.close", "- a.zig:22, 23"),
+            Out("Sock.close", "- a.zig:22, 23"),
+            Out("Sock.close", "0 call(s)"),
+        ],
+    },
+    Case {
+        lang: "lua-receivers-of-every-form",
+        files: &[(
+            "a.lua",
+            "local Conn = {}\nfunction Conn.new() return setmetatable({}, Conn) end\nfunction Conn:close() end\nlocal Sock = {}\nfunction Sock:close() end\nlocal function u(t)\n  t[1]:close()\n  (t or 1):close()\n  open(t):close()\n  Conn.new():close()\nend\n",
+        )],
+        checks: &[
+            Has("Conn.close", "Conn.new():close()", "exact: Conn"),
+            Out("Conn.close", "- a.lua:7, 8, 9"),
+            Not("Sock.close", "Conn.new():close()", ""),
+            Out("Sock.close", "- a.lua:7, 8, 9"),
+        ],
+    },
+    // `init` of another type's name was guessed for `lib.Conn.init()`.
+    Case {
+        lang: "zig-type-of-an-imported-file",
+        files: &[
+            (
+                "a.zig",
+                "pub const Sock = struct { pub fn init() Sock { return Sock{}; } pub fn close(self: *Sock) void { _ = self; } };\npub const Conn = struct { pub fn init() Conn { return Conn{}; } pub fn close(self: *Conn) void { _ = self; } };\n",
+            ),
+            (
+                "b.zig",
+                "const lib = @import(\"a.zig\");\nconst std = @import(\"std\");\nfn c1() void { const c = lib.Conn.init(); c.close(); }\nfn c2() void { var ar = std.heap.ArenaAllocator.init(x); ar.close(); }\n",
+            ),
+        ],
+        checks: &[
+            Has("Conn.close", "fn c1", "exact: Conn"),
+            Not("Sock.close", "fn c1", ""),
+            Not("Sock.close", "fn c2", "exact"),
+            Not("Conn.close", "fn c2", "exact"),
+        ],
+    },
     // C++: a repository's own `begin()` gives no iterator, its `create()` no smart pointer.
     Case {
         lang: "cpp-callee-own-names",

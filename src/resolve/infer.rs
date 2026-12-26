@@ -2342,6 +2342,14 @@ pub(super) fn element_raw(raw: &str) -> Option<String> {
     {
         return Some(of.trim().to_string());
     }
+    // Zig `[]T`, `[4]const T`
+    if let Some((_, of)) = raw.strip_prefix('[').and_then(|r| r.split_once(']'))
+        && !of.is_empty()
+        && !raw.ends_with(']')
+    {
+        let of = of.trim_start_matches('*').trim_start_matches("const ");
+        return Some(of.to_string());
+    }
     // `T[]`, C# `T[,]`: one access with all the indices yields the element.
     if let Some((elem, rank)) = raw.strip_suffix(']').and_then(|r| r.rsplit_once('['))
         && rank.chars().all(|c| c == ',')
